@@ -1,0 +1,178 @@
+---
+title: "BrainEnvGap | Participant selection"
+output:
+  html_document:
+    toc: true
+params:
+  data_dir: "."
+  output_dir: "output"
+---
+
+```{r setup, message=FALSE}
+library(dplyr)
+library(ggplot2)
+library(readr)
+
+knitr::opts_chunk$set(message = FALSE, fig.retina = 2)
+data_dir <- params$data_dir
+out <- params$output_dir
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+
+read_subjects <- function(folder, filename, key = "subject_id") {
+  path <- file.path(data_dir, folder, filename)
+  x <- read_csv(path, col_types = cols(.default = col_guess()), trim_ws = TRUE)
+  stop_for_problems(x)
+  names(x) <- sub("^(\ufeff)+", "", names(x))
+  stopifnot(key %in% names(x), is.character(x[[key]]),
+            !anyNA(x[[key]]), all(nzchar(x[[key]])), !anyDuplicated(x[[key]]))
+  x
+}
+
+rank_general <- function(x) {
+  x[order(x$General, x$subject_id, method = "radix"), ]
+}
+
+save_csv <- function(x, name) write_csv(x, file.path(out, name))
+
+score_cols <- c("General", "Ext", "Int", "ADHD")
+baseline <- read_subjects("data_fromWX", "pfactor_score_wx_baseline.csv", "subjectkey") |>
+  rename(subject_id = subjectkey) |>
+  select(subject_id, all_of(score_cols))
+stopifnot(all(vapply(baseline[score_cols], is.numeric, logical(1))))
+colors <- c(Q1 = "#A5C5DD", Q2 = "#DCE2EE", Q3 = "#EBDDE5", Q4 = "#F6B9B0")
+```
+
+## 1. Baseline cohort and Figure 1A boxplot
+
+```{r cohort}
+demo <- read_subjects("data_fromBMC", "abcd_demo_merged_n6001.csv")
+stopifnot(nrow(demo) == 6001, all(demo$subject_id %in% baseline$subject_id))
+all_participants <- left_join(demo, baseline, by = "subject_id")
+
+# Preserve missing scores in the cohort export and rank observed scores.
+ranked <- rank_general(filter(all_participants, is.finite(General)))
+q <- nrow(ranked) %/% 4L
+remainder <- nrow(ranked) %% 4L
+quartile_sizes <- c(q, q + (remainder + 1L) %/% 2L, q + remainder %/% 2L, q)
+ranked$General_quartile <- rep(names(colors), quartile_sizes)
+save_csv(left_join(all_participants, select(ranked, subject_id, General_quartile),
+                   by = "subject_id"), "baseline_cohort_quartiles.csv")
+
+quartile_summary <- ranked |>
+  group_by(General_quartile) |>
+  summarise(N = n(), Mean = mean(General), SD = sd(General),
+            Median = median(General), .groups = "drop")
+save_csv(quartile_summary, "baseline_quartile_summary.csv")
+knitr::kable(quartile_summary, digits = 3)
+```
+
+```{r fig1a, fig.width=3, fig.height=3.2}
+# Plot all four quartiles in ascending General p-factor order.
+ranked$General_quartile <- factor(ranked$General_quartile, levels = names(colors))
+fig1a <- ggplot(ranked, aes(General_quartile, General,
+                           fill = General_quartile)) +
+  geom_boxplot(width = 0.45, outlier.size = 0.65, linewidth = 0.35,
+               colour = "#777777", outlier.colour = "#B28280") +
+  scale_fill_manual(values = colors, guide = "none") +
+  labs(x = NULL, y = "General p-factor score") +
+  theme_classic(base_size = 11)
+
+ggsave(file.path(out, "Fig1A_pfactor_boxplot_v2.pdf"), fig1a, width = 3, height = 3.2)
+fig1a
+```
+
+## 2. SES-specific p-factor subgroups
+
+Each SES cohort requires complete baseline General, externalizing, internalizing, and ADHD scores. Ranking is independent within each cohort. 
+
+```{r ses-selection}
+cohort_sizes <- c(INR = 4835, Edu = 5308, ADI = 4965)
+covariate_stems <- c(INR = "SES", Edu = "Edu", ADI = "ADI")
+percentages <- c(20L, 25L, 30L)
+quartile_groups <- list()
+group_counts <- list()
+eligible_scores <- baseline[complete.cases(baseline), ]
+
+for (ses in names(cohort_sizes)) {
+  topo <- read_subjects("data_fromBMC", sprintf("topoLabel_%s_n%d.csv", ses, cohort_sizes[[ses]]))
+  cov <- read_subjects("data_fromBMC", sprintf("AgeSexMotionSite_%s.csv", covariate_stems[[ses]]))
+  stopifnot(nrow(topo) == cohort_sizes[[ses]], setequal(topo$subject_id, cov$subject_id))
+  cohort <- rank_general(inner_join(topo, eligible_scores, by = "subject_id"))
+
+  for (pct in percentages) {
+    n_tail <- (nrow(cohort) * pct) %/% 100L
+    stopifnot(n_tail > 0L)
+    groups <- list(low = head(cohort, n_tail), high = tail(cohort, n_tail))
+    for (tail_name in names(groups)) {
+      group <- groups[[tail_name]]
+      suffix <- sprintf("_%s_%s%d_General.csv", ses, tail_name, pct)
+      save_csv(group, paste0("topoLabel", suffix))
+
+      # Align the covariates to the exported topography table by subject ID.
+      cov_rows <- match(group$subject_id, cov$subject_id)
+      save_csv(cov[cov_rows, c("subject_id", "age", "sex", "motion", "site_id")],
+               paste0("covariates", suffix))
+    }
+    group_counts[[paste(ses, pct)]] <- data.frame(
+      SES = ses, Eligible = nrow(cohort), Tail_percent = pct, N_per_tail = n_tail
+    )
+    if (pct == 25L) {
+      quartile_groups[[ses]] <- bind_rows(Q1 = groups$low, Q4 = groups$high, .id = "Quartile")
+    }
+  }
+}
+counts <- bind_rows(group_counts)
+save_csv(counts, "ses_subgroup_counts.csv")
+knitr::kable(counts)
+```
+
+## 3. SES distributions in the extreme quartiles
+
+Income categories use their original brackets. The ADI panel uses the neighborhood deprivation weighted sum.
+
+```{r fig1-ses, fig.width=11, fig.height=3.8}
+income_labels <- c("<5", "5–12", "12–16", "16–25", "25–35", "35–50",
+                   "50–75", "75–100", "100–200", "≥200")
+make_distribution <- function(ses, bins, title) {
+  d <- quartile_groups[[ses]]
+  stopifnot(!anyNA(bins))
+  d$Bin <- bins
+  d$Quartile <- factor(d$Quartile, levels = c("Q1", "Q4"))
+  bin_counts <- count(d, Bin, Quartile, .drop = FALSE)
+  bin_counts$SES <- ses
+  n_tail <- counts$N_per_tail[counts$SES == ses & counts$Tail_percent == 25L]
+
+  plot <- ggplot(bin_counts, aes(Bin, n, fill = Quartile)) +
+    geom_col(position = position_dodge(width = 0.84), width = 0.80) +
+    scale_fill_manual(values = colors, labels = c("Q1 Lowest quartile", "Q4 Highest quartile")) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.06))) +
+    labs(title = title, subtitle = sprintf("n = %s per quartile", format(n_tail, big.mark = ",")),
+         x = NULL, y = "Participants, No.", fill = NULL) +
+    theme_classic(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          legend.position = "top")
+  list(plot = plot, counts = bin_counts)
+}
+
+intervals <- function(x, edges) {
+  labels <- paste(head(edges, -1L), tail(edges, -1L), sep = "–")
+  cut(x, breaks = edges, include.lowest = TRUE, right = TRUE, labels = labels)
+}
+
+panels <- list(
+  make_distribution("INR", factor(quartile_groups$INR$income, levels = 1:10,
+                                  labels = income_labels), "Family income (k)"),
+  make_distribution("Edu", intervals(quartile_groups$Edu$meanParentEdu, seq(4, 24, 2)),
+                    "Parental education (years)"),
+  make_distribution("ADI", intervals(quartile_groups$ADI$reshist_addr1_adi_wsum, seq(0, 130, 10)),
+                    "Area deprivation index (sum)")
+)
+save_csv(bind_rows(lapply(panels, function(panel) panel$counts)), "ses_distribution_bin_counts.csv")
+
+fig_ses <- patchwork::wrap_plots(lapply(panels, function(panel) panel$plot),
+                                nrow = 1, guides = "collect") &
+  theme(legend.position = "top")
+ggsave(file.path(out, "Fig1C_SES_subgroup_distributions_v2.pdf"), fig_ses,
+       width = 11, height = 3.8)
+fig_ses
+```

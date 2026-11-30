@@ -1,0 +1,231 @@
+---
+title: "combine topolabel with ScreenTime"
+author: "shirley"
+date: "2026-07-07"
+output: html_document
+# ============================================================
+# Merge ABCD screen-time variables into three SES topoLabel files
+# ============================================================
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+
+# 1. Paths ---------------------------------------------------
+#topo_dir <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap/medianAnalysis/topolabel"
+topo_dir <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap/medianAnalysis/only_inHighRisk/topoLabel/top25"
+
+#screen_file <- "nt_y_st_used_screen_time_weekly_wide.csv"
+screen_file <- "nt_p_stq_used_screen_time_weekly_wide_invalidTimepointsSetNA.csv"
+
+output_dir <- file.path(topo_dir, "merged_with_ScreenTime_parent")
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+topo_basenames <- c(
+  "topoLabel_INR_high25_General_withSESgap_merged_pfactor4y",
+  "topoLabel_Edu_high25_General_withSESgap_merged_pfactor4y",
+  "topoLabel_ADI_high25_General_withSESgap_merged_pfactor4y"
+)
+
+screen_vars <- c(
+  "src_subject_id",
+  "screen_time_weekly_hr_baseline",
+  "screen_time_weekly_hr_1year",
+  "screen_time_weekly_hr_2year",
+  "screen_time_weekly_hr_3year",
+  "screen_time_weekly_hr_4year"
+)
+
+```
+
+```{r}
+# 2. Helper functions ---------------------------------------
+find_data_file <- function(directory, basename) {
+  candidates <- file.path(
+    directory,
+    paste0(basename, c(".csv", ".CSV", ".txt", ".tsv", ".rds", ".RDS", ".RData", ".rda"))
+  )
+  existing <- candidates[file.exists(candidates)]
+
+  if (length(existing) == 0) {
+    stop("Cannot find file for base name: ", basename,
+         "\nSearched in: ", directory)
+  }
+  if (length(existing) > 1) {
+    warning("Multiple files found for ", basename,
+            ". The first one will be used:\n",
+            paste(existing, collapse = "\n"))
+  }
+  existing[1]
+}
+
+read_data_auto <- function(file) {
+  ext <- tolower(tools::file_ext(file))
+
+  if (ext == "csv") {
+    dat <- readr::read_csv(file, show_col_types = FALSE)
+  } else if (ext %in% c("txt", "tsv")) {
+    dat <- readr::read_tsv(file, show_col_types = FALSE)
+  } else if (ext == "rds") {
+    dat <- readRDS(file)
+  } else if (ext %in% c("rdata", "rda")) {
+    object_names <- load(file)
+    if (length(object_names) != 1) {
+      stop("RData file must contain exactly one object: ", file,
+           "\nObjects found: ", paste(object_names, collapse = ", "))
+    }
+    dat <- get(object_names[1])
+  } else {
+    stop("Unsupported file type: ", file)
+  }
+
+  as_tibble(dat)
+}
+
+standardize_subject_id <- function(dat) {
+  if (!"src_subject_id" %in% names(dat)) {
+    stop("Variable 'src_subject_id' is missing.")
+  }
+
+  dat %>%
+    mutate(src_subject_id = stringr::str_trim(as.character(src_subject_id)))
+}
+
+```
+
+```{r}
+# 3. Read and prepare screen-time table ---------------------
+screen_dat <- readr::read_csv(
+  screen_file,
+  show_col_types = FALSE,
+  na = c("", "NA", "N/A", ".", "-999", "-9999")
+) %>%
+  standardize_subject_id()
+
+missing_screen_vars <- setdiff(screen_vars, names(screen_dat))
+if (length(missing_screen_vars) > 0) {
+  stop("The screen-time table is missing the following variables:\n",
+       paste(missing_screen_vars, collapse = ", "))
+}
+
+screen_dat <- screen_dat %>%
+  select(all_of(screen_vars))
+
+duplicate_screen_ids <- screen_dat %>%
+  count(src_subject_id, name = "n") %>%
+  filter(n > 1)
+
+if (nrow(duplicate_screen_ids) > 0) {
+  stop("Duplicate src_subject_id values were found in the screen-time table.\n",
+       "Please resolve duplicates before merging.\n",
+       "Number of duplicated IDs: ", nrow(duplicate_screen_ids))
+}
+
+message("Screen-time subjects: ", nrow(screen_dat))
+
+```
+
+```{r}
+# 4. Merge function -----------------------------------------
+merge_screen_to_topolabel <- function(topo_basename) {
+  topo_file <- find_data_file(topo_dir, topo_basename)
+  message("\nProcessing: ", topo_file)
+
+  topo_dat <- read_data_auto(topo_file) %>%
+    standardize_subject_id()
+
+  duplicate_topo_ids <- topo_dat %>%
+    count(src_subject_id, name = "n") %>%
+    filter(n > 1)
+
+  if (nrow(duplicate_topo_ids) > 0) {
+    warning("The topoLabel file contains duplicated src_subject_id values: ",
+            nrow(duplicate_topo_ids),
+            "\nAll original rows will be retained.")
+  }
+
+  # Remove existing screen-time columns if rerunning the script
+  existing_screen_cols <- intersect(
+    setdiff(screen_vars, "src_subject_id"),
+    names(topo_dat)
+  )
+
+  if (length(existing_screen_cols) > 0) {
+    topo_dat <- topo_dat %>%
+      select(-all_of(existing_screen_cols))
+  }
+
+  # left_join keeps topoLabel as the master table and appends screen variables
+  merged_dat <- topo_dat %>%
+    left_join(screen_dat, by = "src_subject_id")
+
+  matched_ids <- intersect(unique(topo_dat$src_subject_id), unique(screen_dat$src_subject_id))
+  unmatched_topo <- topo_dat %>%
+    filter(!src_subject_id %in% screen_dat$src_subject_id) %>%
+    distinct(src_subject_id)
+  screen_only_ids <- screen_dat %>%
+    filter(!src_subject_id %in% topo_dat$src_subject_id) %>%
+    distinct(src_subject_id)
+
+  message("  topoLabel rows: ", nrow(topo_dat))
+  message("  matched subject IDs: ", length(matched_ids))
+  message("  topoLabel IDs without screen time: ", nrow(unmatched_topo))
+  message("  screen-time IDs absent from topoLabel: ", nrow(screen_only_ids))
+
+  output_file <- file.path(
+    output_dir,
+    paste0(topo_basename, "_screen_time.csv")
+  )
+
+  readr::write_csv(merged_dat, output_file, na = "")
+  readr::write_csv(
+    unmatched_topo,
+    file.path(output_dir, paste0(topo_basename, "_unmatched_topo_ids.csv"))
+  )
+  readr::write_csv(
+    screen_only_ids,
+    file.path(output_dir, paste0(topo_basename, "_screen_only_ids.csv"))
+  )
+
+  message("  output: ", output_file)
+  invisible(merged_dat)
+}
+
+```
+
+```{r}
+# 5. Run all three merges -----------------------------------
+merged_results <- setNames(
+  lapply(topo_basenames, merge_screen_to_topolabel),
+  topo_basenames
+)
+
+```
+
+```{r}
+# 6. Summary ------------------------------------------------
+merge_summary <- tibble(
+  topo_file = names(merged_results),
+  n_rows = map_int(merged_results, nrow),
+  n_columns = map_int(merged_results, ncol),
+  n_baseline = map_int(merged_results, ~ sum(!is.na(.x$screen_time_weekly_hr_baseline))),
+  n_1year = map_int(merged_results, ~ sum(!is.na(.x$screen_time_weekly_hr_1year))),
+  n_2year = map_int(merged_results, ~ sum(!is.na(.x$screen_time_weekly_hr_2year))),
+  n_3year = map_int(merged_results, ~ sum(!is.na(.x$screen_time_weekly_hr_3year))),
+  n_4year = map_int(merged_results, ~ sum(!is.na(.x$screen_time_weekly_hr_4year)))
+)
+
+print(merge_summary)
+readr::write_csv(
+  merge_summary,
+  file.path(output_dir, "screen_time_merge_summary.csv")
+)
+
+message("\nAll merges completed.")
+message("Output directory: ", output_dir)
+
+```
+
+

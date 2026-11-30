@@ -1,0 +1,942 @@
+---
+title: "SESgap → Sleep → p factor Mediation"
+author: "shirley"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+rm(list = ls())
+
+library(dplyr)
+library(tidyr)
+library(readr)
+library(stringr)
+library(purrr)
+library(mediation)
+library(lme4)
+library(lmerTest)
+
+select <- dplyr::select
+filter <- dplyr::filter
+
+set.seed(20260711)
+```
+
+# 1. Analysis logic
+
+This script tests whether sleep variables mediate the association between baseline SESgap and p factor outcomes.
+
+Exposure:
+
+- `SESgap`
+
+Sleep mediators:
+
+- `sleepdisturb1_p`
+- `sds_p_ss_total`
+
+Mediator/outcome temporal plan:
+
+- sleep at 0y → p factor at 0y, 1y, 2y, 3y, 4y
+- sleep at 1y → p factor at 1y, 2y, 3y, 4y
+- sleep at 2y → p factor at 2y, 3y, 4y
+- sleep at 3y → p factor at 3y, 4y
+- sleep at 4y → p factor at 4y
+
+The script uses only GAM-significant SESgap → p factor outcomes from the **withoutBaselinePfactor** analysis. Therefore, the mediation is interpreted as mediation of current/future absolute behavioral risk, not mediation of p-factor change after baseline outcome adjustment.
+
+# 2. User settings
+
+```{r user-settings}
+############################################################
+## 0. User settings
+############################################################
+
+#SES_name <- "INR"
+#SES_name <- "Edu"
+SES_name <- "ADI"
+
+top_n <- 25
+top_tag <- paste0("top", top_n)
+group_tag <- paste0("high", top_n)
+
+## Fixed as requested: only use without-baseline-pfactor GAM results
+USE_BASELINE_OUTCOME_CONTROL <- FALSE
+baseline_tag_gam <- "withoutBaselinePfactor"
+
+USE_TRUE_SES_CONTROL <- TRUE
+USE_GAM_SIGNIFICANT_OUTCOMES_ONLY <- TRUE
+GAM_FDR_THRESHOLD <- 0.05
+
+## Site as random intercept in both mediator and outcome models.
+## If mediation::mediate() or lmer fails in your local environment, set this to FALSE.
+#USE_SITE_RANDOM_EFFECT <- TRUE
+USE_SITE_RANDOM_EFFECT <- FALSE
+
+MEDIATION_SIMS <- 1000
+MIN_COMPLETE_N <- 100
+
+## FDR output:
+## The script always saves multiple FDR columns:
+##   1) no extra FDR after GAM selection: use raw ACME_P
+##   2) ACME_P_FDR_by_sleepvar_time: within each sleep variable × mediator timepoint
+##   3) ACME_P_FDR_by_sleepvar: within each sleep variable across all waves/outcomes
+##   4) ACME_P_FDR_global: across all successful mediation tests
+PRIMARY_FDR_COLUMN <- "ACME_P_FDR_by_sleepvar_time"
+```
+
+# 3. Paths
+
+```{r paths}
+project_dir <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap"
+
+############################################################
+## Topolabel file with SDSC wide variables
+############################################################
+
+topolabel_file <- file.path(
+  project_dir,
+  "medianAnalysis/only_inHighRisk/topoLabel",
+  top_tag,
+  "merged_with_SDSC_sleep",
+  paste0(
+    "topoLabel_", SES_name, "_", group_tag,
+    "_General_withSESgap_merged_pfactor4y_withSDSCwide.csv"
+  )
+)
+
+if (!file.exists(topolabel_file)) {
+  stop("Topolabel file does not exist: ", topolabel_file)
+}
+
+############################################################
+## True SES variable
+############################################################
+
+if (SES_name == "INR") {
+  true_ses_var <- "adjIncome"
+} else if (SES_name == "Edu") {
+  true_ses_var <- "meanParentEdu"
+} else if (SES_name == "ADI") {
+  true_ses_var <- "reshist_addr1_adi_perc"
+} else {
+  stop("Unknown SES_name. Please use INR, Edu, or ADI.")
+}
+
+############################################################
+## GAM result file: only withoutBaselinePfactor
+############################################################
+pick_first_existing <- function(paths, label = "File") {
+  hit <- paths[file.exists(paths)]
+  
+  if (length(hit) == 0) {
+    stop(
+      label, " does not exist. Checked paths:\n",
+      paste(paths, collapse = "\n")
+    )
+  }
+  
+  return(hit[[1]])
+}
+
+gam_result_dir_candidates <- c(
+  file.path(
+    project_dir, "ECNP2026/step03_SESgap/results_new_withSiteRandom",
+    top_tag, paste0("SESgap_", SES_name, "_", group_tag, "_results")
+  ),
+  file.path(
+    project_dir, "ECNP2026/step03_SESgap/results_new",
+    top_tag, paste0("SESgap_", SES_name, "_", group_tag, "_results")
+  )
+)
+
+gam_result_file_candidates <- as.vector(sapply(
+  gam_result_dir_candidates,
+  function(d) {
+    file.path(
+      d,
+      c(
+        paste0("SESgap_pfactor_gam_siteRandom_", baseline_tag_gam, ".csv"),
+        paste0("SESgap_pfactor_lm_gam_siteRandom_", baseline_tag_gam, ".csv"),
+        paste0("SESgap_pfactor_lm_gam_", baseline_tag_gam, ".csv")
+      )
+    )
+  }
+))
+
+gam_result_file <- pick_first_existing(
+  gam_result_file_candidates,
+  "GAM result file"
+)
+
+############################################################
+## Output directory
+############################################################
+
+site_tag <- ifelse(USE_SITE_RANDOM_EFFECT, "siteRandom", "siteFixed")
+
+output_root_dir <- file.path(
+  project_dir,
+  "medianAnalysis/only_inHighRisk/mediate_withSleep/results_new",
+  top_tag,
+  "mediation_withSESgap_sig/sleep"
+)
+
+save_dir <- file.path(
+  output_root_dir,
+  SES_name,
+  paste0(
+    "GAMselected_withoutBaselineOutcome_",
+    site_tag
+  )
+)
+
+dir.create(save_dir, recursive = TRUE, showWarnings = FALSE)
+
+cat("SES_name:", SES_name, "\n")
+cat("Topolabel file:", topolabel_file, "\n")
+cat("GAM result file:", gam_result_file, "\n")
+cat("Save directory:", save_dir, "\n")
+```
+
+# 4. Read and validate data
+
+```{r read-data}
+if (!file.exists(topolabel_file)) {
+  stop("Topolabel file does not exist: ", topolabel_file)
+}
+
+df_behav <- readr::read_csv(
+  topolabel_file,
+  show_col_types = FALSE,
+  na = c("", "NA", "N/A", ".", "-999", "-9999")
+)
+
+required_core_vars <- c(
+  "src_subject_id",
+  "SESgap",
+  "age",
+  "sex",
+  "motion",
+  "site_id"
+)
+
+missing_core_vars <- setdiff(required_core_vars, names(df_behav))
+if (length(missing_core_vars) > 0) {
+  stop(
+    paste0(
+      "Missing required variables:\n",
+      paste(missing_core_vars, collapse = ", ")
+    )
+  )
+}
+
+if (USE_TRUE_SES_CONTROL && !true_ses_var %in% names(df_behav)) {
+  stop("True SES variable is missing: ", true_ses_var)
+}
+
+timepoints <- c("0y", "1y", "2y", "3y", "4y")
+time_index <- setNames(seq_along(timepoints) - 1, timepoints)
+
+sleep_bases <- c("sleepdisturb1_p", "sds_p_ss_total")
+sleep_vars_expected <- as.vector(sapply(
+  sleep_bases,
+  function(v) paste0(v, "_", timepoints)
+))
+
+missing_sleep_vars <- setdiff(sleep_vars_expected, names(df_behav))
+if (length(missing_sleep_vars) > 0) {
+  stop(
+    "Missing sleep wide variables. Please check the SDSC merge step:\n",
+    paste(missing_sleep_vars, collapse = ", ")
+  )
+}
+
+df_behav <- df_behav %>%
+  mutate(
+    src_subject_id = str_trim(as.character(src_subject_id)),
+    SESgap_X = as.numeric(SESgap),
+    sex = as.factor(sex),
+    site_id = as.factor(site_id)
+  )
+
+if (USE_TRUE_SES_CONTROL) {
+  df_behav$True_SES <- as.numeric(df_behav[[true_ses_var]])
+}
+
+duplicate_ids <- df_behav %>%
+  count(src_subject_id, name = "n") %>%
+  filter(n > 1)
+
+if (nrow(duplicate_ids) > 0) {
+  warning("Duplicated src_subject_id values found: ", nrow(duplicate_ids))
+}
+```
+
+# 5. Define p factor outcomes and sleep mediator-outcome pairs
+
+```{r outcome-table}
+domains <- c("general", "EXT", "ADHD", "INT")
+
+get_outcome_name <- function(domain, tp, df_colnames) {
+
+  candidate <- paste0(domain, "_", tp)
+
+  if (candidate %in% df_colnames) {
+    return(candidate)
+  }
+
+  if (tp == "0y") {
+    if (domain == "general" && "General" %in% df_colnames) return("General")
+    if (domain == "EXT" && "Ext" %in% df_colnames) return("Ext")
+    if (domain == "ADHD" && "ADHD" %in% df_colnames) return("ADHD")
+    if (domain == "INT" && "Int" %in% df_colnames) return("Int")
+  }
+
+  return(NA_character_)
+}
+
+all_outcome_table <- tidyr::crossing(
+  Domain = domains,
+  Timepoint = timepoints
+) %>%
+  mutate(
+    Outcome = purrr::map2_chr(
+      Domain, Timepoint,
+      ~ get_outcome_name(.x, .y, names(df_behav))
+    ),
+    Outcome_Time_Index = time_index[Timepoint]
+  ) %>%
+  filter(!is.na(Outcome), Outcome %in% names(df_behav))
+
+mediator_table <- tidyr::crossing(
+  Mediator_Base = sleep_bases,
+  Mediator_Timepoint = timepoints
+) %>%
+  mutate(
+    Mediator = paste0(Mediator_Base, "_", Mediator_Timepoint),
+    Mediator_Label = case_when(
+      Mediator_Base == "sleepdisturb1_p" ~ "Sleep duration / sleepdisturb1_p",
+      Mediator_Base == "sds_p_ss_total" ~ "SDSC total score",
+      TRUE ~ Mediator_Base
+    ),
+    Mediator_Time_Index = time_index[Mediator_Timepoint]
+  ) %>%
+  filter(Mediator %in% names(df_behav))
+
+analysis_plan_all <- tidyr::crossing(
+  mediator_table,
+  all_outcome_table
+) %>%
+  mutate(
+    Temporal_Order = case_when(
+      Outcome_Time_Index > Mediator_Time_Index ~ "prospective",
+      Outcome_Time_Index == Mediator_Time_Index ~ "contemporaneous",
+      TRUE ~ "invalid"
+    )
+  ) %>%
+  filter(Outcome_Time_Index >= Mediator_Time_Index) %>%
+  arrange(Mediator_Base, Mediator_Time_Index, Domain, Outcome_Time_Index)
+
+cat("All possible sleep mediation models before GAM filtering:", nrow(analysis_plan_all), "\n")
+```
+
+# 6. Restrict to GAM-significant SESgap outcomes
+
+```{r select-gam-outcomes}
+if (USE_GAM_SIGNIFICANT_OUTCOMES_ONLY) {
+
+  if (!file.exists(gam_result_file)) {
+    stop("GAM result file does not exist: ", gam_result_file)
+  }
+
+  gam_df <- readr::read_csv(gam_result_file, show_col_types = FALSE)
+
+  required_gam_vars <- c(
+    "Model", "Domain", "Timepoint", "Outcome",
+    "estimate", "p.value", "p_fdr_by_domain_timepoints"
+  )
+
+  missing_gam_vars <- setdiff(required_gam_vars, names(gam_df))
+
+  if (length(missing_gam_vars) > 0) {
+    stop(
+      paste0(
+        "GAM result file is missing:\n",
+        paste(missing_gam_vars, collapse = ", ")
+      )
+    )
+  }
+
+  selected_gam_outcomes <- gam_df %>%
+    filter(str_detect(tolower(Model), "gam")) %>%
+    { if ("Control_Baseline_Pfactor" %in% names(.)) filter(., Control_Baseline_Pfactor == FALSE) else . } %>%
+    filter(p_fdr_by_domain_timepoints <= GAM_FDR_THRESHOLD) %>%
+    select(
+      Domain, Timepoint, Outcome,
+      GAM_Model = Model,
+      GAM_Estimate = estimate,
+      GAM_P = p.value,
+      GAM_P_FDR_by_domain_timepoints = p_fdr_by_domain_timepoints
+    ) %>%
+    distinct()
+
+  if (nrow(selected_gam_outcomes) == 0) {
+    stop("No GAM-significant outcomes found in the withoutBaselinePfactor result file.")
+  }
+
+  selected_analysis_plan <- analysis_plan_all %>%
+    inner_join(
+      selected_gam_outcomes,
+      by = c("Domain", "Timepoint", "Outcome")
+    )
+
+} else {
+
+  selected_analysis_plan <- analysis_plan_all %>%
+    mutate(
+      GAM_Model = NA_character_,
+      GAM_Estimate = NA_real_,
+      GAM_P = NA_real_,
+      GAM_P_FDR_by_domain_timepoints = NA_real_
+    )
+}
+
+if (nrow(selected_analysis_plan) == 0) {
+  stop("No mediation models remain after GAM filtering.")
+}
+
+write_csv(
+  selected_analysis_plan,
+  file.path(save_dir, "Selected_sleep_mediator_outcome_plan.csv")
+)
+
+cat("Selected mediation models after GAM filtering:", nrow(selected_analysis_plan), "\n")
+print(selected_analysis_plan)
+```
+
+# 7. Helper functions
+
+```{r helper-functions}
+safe_scale <- function(x, variable_name) {
+  x <- as.numeric(x)
+  x[!is.finite(x)] <- NA_real_
+  x_sd <- sd(x, na.rm = TRUE)
+  if (all(is.na(x)) || is.na(x_sd) || x_sd == 0) {
+    stop(variable_name, " has no usable variance.")
+  }
+  as.numeric(scale(x))
+}
+
+first_existing_p_col <- function(coef_mat) {
+  candidates <- c("Pr(>|t|)", "Pr(>|z|)")
+  hit <- intersect(candidates, colnames(coef_mat))
+  if (length(hit) == 0) return(NA_character_)
+  hit[[1]]
+}
+
+extract_fixed_row <- function(model, term) {
+  cm <- coef(summary(model))
+  if (!term %in% rownames(cm)) {
+    stop("Term not found in model coefficient table: ", term)
+  }
+
+  p_col <- first_existing_p_col(cm)
+
+  tibble(
+    Estimate = unname(cm[term, "Estimate"]),
+    Std_Error = unname(cm[term, "Std. Error"]),
+    Statistic = if ("t value" %in% colnames(cm)) {
+      unname(cm[term, "t value"])
+    } else if ("z value" %in% colnames(cm)) {
+      unname(cm[term, "z value"])
+    } else {
+      NA_real_
+    },
+    P = if (!is.na(p_col)) unname(cm[term, p_col]) else NA_real_
+  )
+}
+```
+
+# 8. Mediation function
+
+```{r mediation-function}
+run_sesgap_sleep_mediation <- function(
+    mediator_var,
+    mediator_base,
+    mediator_timepoint,
+    outcome_var,
+    outcome_timepoint,
+    data,
+    sims = 1000,
+    use_true_ses_control = TRUE,
+    use_site_random_effect = TRUE,
+    min_complete_n = 100
+) {
+
+  required_vars <- c(
+    "SESgap_X", mediator_var, outcome_var,
+    "age", "sex", "motion", "site_id"
+  )
+
+  if (use_true_ses_control) {
+    required_vars <- c(required_vars, "True_SES")
+  }
+
+  missing_vars <- setdiff(required_vars, names(data))
+  if (length(missing_vars) > 0) {
+    stop("Missing variables: ", paste(missing_vars, collapse = ", "))
+  }
+
+  tmp_df <- data %>%
+    transmute(
+      SESgap_X = as.numeric(SESgap_X),
+      Mediator_Value = as.numeric(.data[[mediator_var]]),
+      outcome = as.numeric(.data[[outcome_var]]),
+      age = as.numeric(age),
+      sex = as.factor(sex),
+      motion = as.numeric(motion),
+      site_id = as.factor(site_id),
+      True_SES = if (use_true_ses_control) as.numeric(True_SES) else NA_real_
+    )
+
+  complete_vars <- c(
+    "SESgap_X", "Mediator_Value", "outcome",
+    "age", "sex", "motion", "site_id"
+  )
+
+  if (use_true_ses_control) {
+    complete_vars <- c(complete_vars, "True_SES")
+  }
+
+  tmp_df <- tmp_df %>%
+    drop_na(all_of(complete_vars)) %>%
+    droplevels()
+
+  if (nrow(tmp_df) < min_complete_n) {
+    stop("Complete-case N below threshold: ", nrow(tmp_df))
+  }
+  if (nlevels(tmp_df$sex) < 2) stop("sex has fewer than two levels.")
+  if (nlevels(tmp_df$site_id) < 2) stop("site_id has fewer than two levels.")
+
+  tmp_df <- tmp_df %>%
+    mutate(
+      SESgap_z = safe_scale(SESgap_X, "SESgap_X"),
+      Mediator_z = safe_scale(Mediator_Value, mediator_var),
+      outcome_z = safe_scale(outcome, outcome_var),
+      age_z = safe_scale(age, "age"),
+      motion_z = safe_scale(motion, "motion")
+    )
+
+  if (use_true_ses_control) {
+    tmp_df$True_SES_z <- safe_scale(tmp_df$True_SES, "True_SES")
+  }
+
+  mediator_rhs <- c(
+    "SESgap_z",
+    "splines::ns(age_z, df = 3)",
+    "sex",
+    "motion_z"
+  )
+  if (use_true_ses_control) mediator_rhs <- c(mediator_rhs, "True_SES_z")
+
+  outcome_rhs <- c(
+    "SESgap_z",
+    "Mediator_z",
+    "splines::ns(age_z, df = 3)",
+    "sex",
+    "motion_z"
+  )
+  if (use_true_ses_control) outcome_rhs <- c(outcome_rhs, "True_SES_z")
+
+  if (use_site_random_effect) {
+    mediator_formula <- as.formula(
+      paste("Mediator_z ~", paste(c(mediator_rhs, "(1 | site_id)"), collapse = " + "))
+    )
+    outcome_formula <- as.formula(
+      paste("outcome_z ~", paste(c(outcome_rhs, "(1 | site_id)"), collapse = " + "))
+    )
+
+    mediator_model <- lmerTest::lmer(
+      mediator_formula,
+      data = tmp_df,
+      REML = FALSE,
+      control = lme4::lmerControl(
+        optimizer = "bobyqa",
+        optCtrl = list(maxfun = 2e5)
+      )
+    )
+
+    outcome_model <- lmerTest::lmer(
+      outcome_formula,
+      data = tmp_df,
+      REML = FALSE,
+      control = lme4::lmerControl(
+        optimizer = "bobyqa",
+        optCtrl = list(maxfun = 2e5)
+      )
+    )
+
+    mediator_singular <- lme4::isSingular(mediator_model, tol = 1e-4)
+    outcome_singular <- lme4::isSingular(outcome_model, tol = 1e-4)
+
+  } else {
+
+    mediator_formula <- as.formula(
+      paste("Mediator_z ~", paste(c(mediator_rhs, "site_id"), collapse = " + "))
+    )
+    outcome_formula <- as.formula(
+      paste("outcome_z ~", paste(c(outcome_rhs, "site_id"), collapse = " + "))
+    )
+
+    mediator_model <- lm(mediator_formula, data = tmp_df)
+    outcome_model <- lm(outcome_formula, data = tmp_df)
+
+    mediator_singular <- NA
+    outcome_singular <- NA
+  }
+
+  med_fit <- mediation::mediate(
+    model.m = mediator_model,
+    model.y = outcome_model,
+    treat = "SESgap_z",
+    mediator = "Mediator_z",
+    boot = FALSE,
+    sims = sims
+  )
+
+  med_sum <- summary(med_fit)
+
+  a_path <- extract_fixed_row(mediator_model, "SESgap_z")
+  b_path <- extract_fixed_row(outcome_model, "Mediator_z")
+  c_prime_path <- extract_fixed_row(outcome_model, "SESgap_z")
+
+  tibble(
+    Mediator = mediator_var,
+    Mediator_Base = mediator_base,
+    Mediator_Timepoint = mediator_timepoint,
+    Outcome = outcome_var,
+    Outcome_Timepoint = outcome_timepoint,
+    Temporal_Order = ifelse(
+      mediator_timepoint == outcome_timepoint,
+      "contemporaneous",
+      "prospective"
+    ),
+    N = nrow(tmp_df),
+
+    A_Path_Estimate = a_path$Estimate,
+    A_Path_SE = a_path$Std_Error,
+    A_Path_Statistic = a_path$Statistic,
+    A_Path_P = a_path$P,
+
+    B_Path_Estimate = b_path$Estimate,
+    B_Path_SE = b_path$Std_Error,
+    B_Path_Statistic = b_path$Statistic,
+    B_Path_P = b_path$P,
+
+    Cprime_Path_Estimate = c_prime_path$Estimate,
+    Cprime_Path_SE = c_prime_path$Std_Error,
+    Cprime_Path_Statistic = c_prime_path$Statistic,
+    Cprime_Path_P = c_prime_path$P,
+
+    ACME = med_sum$d0,
+    ACME_CI_low = med_sum$d0.ci[1],
+    ACME_CI_high = med_sum$d0.ci[2],
+    ACME_P = med_sum$d0.p,
+
+    ADE = med_sum$z0,
+    ADE_CI_low = med_sum$z0.ci[1],
+    ADE_CI_high = med_sum$z0.ci[2],
+    ADE_P = med_sum$z0.p,
+
+    Total_Effect = med_sum$tau.coef,
+    Total_Effect_CI_low = med_sum$tau.ci[1],
+    Total_Effect_CI_high = med_sum$tau.ci[2],
+    Total_Effect_P = med_sum$tau.p,
+
+    Prop_Mediated = med_sum$n0,
+    Prop_Mediated_CI_low = med_sum$n0.ci[1],
+    Prop_Mediated_CI_high = med_sum$n0.ci[2],
+    Prop_Mediated_P = med_sum$n0.p,
+
+    Use_Baseline_Outcome_Control = FALSE,
+    Use_True_SES_Control = use_true_ses_control,
+    True_SES_Var = ifelse(use_true_ses_control, true_ses_var, NA_character_),
+    Use_Site_Random_Effect = use_site_random_effect,
+    Mediator_Model_Singular = mediator_singular,
+    Outcome_Model_Singular = outcome_singular,
+    Mediator_Formula = paste(deparse(mediator_formula), collapse = ""),
+    Outcome_Formula = paste(deparse(outcome_formula), collapse = "")
+  )
+}
+```
+
+# 9. Run mediation models
+
+```{r run-models}
+mediation_results_list <- vector("list", nrow(selected_analysis_plan))
+
+for (k in seq_len(nrow(selected_analysis_plan))) {
+
+  current <- selected_analysis_plan[k, ]
+
+  cat(
+    "\nRunning:",
+    current$Mediator,
+    "→",
+    current$Outcome,
+    "(", current$Temporal_Order, ")\n"
+  )
+
+  tmp_res <- tryCatch(
+    run_sesgap_sleep_mediation(
+      mediator_var = current$Mediator,
+      mediator_base = current$Mediator_Base,
+      mediator_timepoint = current$Mediator_Timepoint,
+      outcome_var = current$Outcome,
+      outcome_timepoint = current$Timepoint,
+      data = df_behav,
+      sims = MEDIATION_SIMS,
+      use_true_ses_control = USE_TRUE_SES_CONTROL,
+      use_site_random_effect = USE_SITE_RANDOM_EFFECT,
+      min_complete_n = MIN_COMPLETE_N
+    ) %>%
+      mutate(Error_Message = NA_character_),
+
+    error = function(e) {
+      warning(
+        "Model failed for ", current$Mediator,
+        " → ", current$Outcome,
+        ": ", conditionMessage(e)
+      )
+
+      tibble(
+        Mediator = current$Mediator,
+        Mediator_Base = current$Mediator_Base,
+        Mediator_Timepoint = current$Mediator_Timepoint,
+        Outcome = current$Outcome,
+        Outcome_Timepoint = current$Timepoint,
+        Temporal_Order = current$Temporal_Order,
+        Error_Message = conditionMessage(e)
+      )
+    }
+  )
+
+  mediation_results_list[[k]] <- tmp_res %>%
+    mutate(
+      Domain = current$Domain,
+      Timepoint = current$Timepoint,
+      Mediator_Label = current$Mediator_Label,
+      Analysis_Type = "GAM_selected_SESgap_sleep_mediation_withoutBaselineOutcome",
+      GAM_Model = current$GAM_Model,
+      GAM_Estimate = current$GAM_Estimate,
+      GAM_P = current$GAM_P,
+      GAM_P_FDR_by_domain_timepoints = current$GAM_P_FDR_by_domain_timepoints
+    )
+}
+
+mediation_results <- bind_rows(mediation_results_list) %>%
+  mutate(Model_Success = is.na(Error_Message))
+```
+
+# 10. FDR correction
+
+```{r fdr}
+## No extra mediation-level FDR after GAM selection:
+## Use ACME_P directly. This is the most liberal summary.
+
+mediation_results <- mediation_results %>%
+  mutate(
+    ACME_P_noExtraFDR_afterGAMSelection = ACME_P,
+    ADE_P_noExtraFDR_afterGAMSelection = ADE_P,
+    Total_Effect_P_noExtraFDR_afterGAMSelection = Total_Effect_P
+  )
+
+## FDR within the same sleep variable × same mediator timepoint.
+## Example: sleepdisturb1_p_0y mediating all selected 0y/1y/2y/3y/4y p-factor outcomes.
+mediation_results <- mediation_results %>%
+  group_by(Mediator_Base, Mediator_Timepoint) %>%
+  mutate(
+    ACME_P_FDR_by_sleepvar_time = ifelse(
+      Model_Success,
+      p.adjust(ACME_P, method = "fdr"),
+      NA_real_
+    ),
+    ADE_P_FDR_by_sleepvar_time = ifelse(
+      Model_Success,
+      p.adjust(ADE_P, method = "fdr"),
+      NA_real_
+    ),
+    Total_Effect_P_FDR_by_sleepvar_time = ifelse(
+      Model_Success,
+      p.adjust(Total_Effect_P, method = "fdr"),
+      NA_real_
+    )
+  ) %>%
+  ungroup()
+
+## FDR within the same sleep variable across all mediator waves and outcomes.
+mediation_results <- mediation_results %>%
+  group_by(Mediator_Base) %>%
+  mutate(
+    ACME_P_FDR_by_sleepvar = ifelse(
+      Model_Success,
+      p.adjust(ACME_P, method = "fdr"),
+      NA_real_
+    ),
+    ADE_P_FDR_by_sleepvar = ifelse(
+      Model_Success,
+      p.adjust(ADE_P, method = "fdr"),
+      NA_real_
+    ),
+    Total_Effect_P_FDR_by_sleepvar = ifelse(
+      Model_Success,
+      p.adjust(Total_Effect_P, method = "fdr"),
+      NA_real_
+    )
+  ) %>%
+  ungroup()
+
+## Global FDR across all successful mediation tests.
+mediation_results <- mediation_results %>%
+  mutate(
+    ACME_P_FDR_global = ifelse(
+      Model_Success,
+      p.adjust(ACME_P, method = "fdr"),
+      NA_real_
+    ),
+    ADE_P_FDR_global = ifelse(
+      Model_Success,
+      p.adjust(ADE_P, method = "fdr"),
+      NA_real_
+    ),
+    Total_Effect_P_FDR_global = ifelse(
+      Model_Success,
+      p.adjust(Total_Effect_P, method = "fdr"),
+      NA_real_
+    )
+  )
+```
+
+# 11. Summaries and output
+
+```{r summaries}
+sig_no_extra_fdr <- mediation_results %>%
+  filter(Model_Success, ACME_P_noExtraFDR_afterGAMSelection < 0.05) %>%
+  arrange(Mediator_Base, Mediator_Timepoint, Domain, Timepoint, ACME_P)
+
+sig_fdr_by_sleepvar_time <- mediation_results %>%
+  filter(Model_Success, ACME_P_FDR_by_sleepvar_time < 0.05) %>%
+  arrange(Mediator_Base, Mediator_Timepoint, Domain, Timepoint, ACME_P_FDR_by_sleepvar_time)
+
+sig_fdr_by_sleepvar <- mediation_results %>%
+  filter(Model_Success, ACME_P_FDR_by_sleepvar < 0.05) %>%
+  arrange(Mediator_Base, Mediator_Timepoint, Domain, Timepoint, ACME_P_FDR_by_sleepvar)
+
+sig_fdr_global <- mediation_results %>%
+  filter(Model_Success, ACME_P_FDR_global < 0.05) %>%
+  arrange(Mediator_Base, Mediator_Timepoint, Domain, Timepoint, ACME_P_FDR_global)
+
+prospective_results <- mediation_results %>%
+  filter(Model_Success, Temporal_Order == "prospective")
+
+sig_prospective_by_sleepvar_time <- prospective_results %>%
+  filter(ACME_P_FDR_by_sleepvar_time < 0.05) %>%
+  arrange(Mediator_Base, Mediator_Timepoint, Domain, Timepoint, ACME_P_FDR_by_sleepvar_time)
+
+failed_models <- mediation_results %>%
+  filter(!Model_Success) %>%
+  select(
+    Mediator, Mediator_Base, Mediator_Timepoint,
+    Outcome, Outcome_Timepoint,
+    Domain, Error_Message
+  )
+
+sleep_summary <- df_behav %>%
+  summarise(
+    across(
+      all_of(sleep_vars_expected),
+      list(
+        n = ~ sum(!is.na(.x)),
+        mean = ~ mean(.x, na.rm = TRUE),
+        sd = ~ sd(.x, na.rm = TRUE),
+        median = ~ median(.x, na.rm = TRUE),
+        q1 = ~ quantile(.x, 0.25, na.rm = TRUE),
+        q3 = ~ quantile(.x, 0.75, na.rm = TRUE)
+      ),
+      .names = "{.col}_{.fn}"
+    )
+  )
+
+write_csv(
+  mediation_results,
+  file.path(save_dir, "GAM_selected_sleep_mediation_results_all.csv")
+)
+
+write_csv(
+  sig_no_extra_fdr,
+  file.path(save_dir, "Significant_sleep_mediation_noExtraFDR_afterGAMSelection.csv")
+)
+
+write_csv(
+  sig_fdr_by_sleepvar_time,
+  file.path(save_dir, "Significant_sleep_mediation_FDR_bySleepVariableTime.csv")
+)
+
+write_csv(
+  sig_fdr_by_sleepvar,
+  file.path(save_dir, "Significant_sleep_mediation_FDR_bySleepVariable.csv")
+)
+
+write_csv(
+  sig_fdr_global,
+  file.path(save_dir, "Significant_sleep_mediation_FDR_global.csv")
+)
+
+write_csv(
+  prospective_results,
+  file.path(save_dir, "Prospective_sleep_mediation_results.csv")
+)
+
+write_csv(
+  sig_prospective_by_sleepvar_time,
+  file.path(save_dir, "Significant_prospective_sleep_mediation_FDR_bySleepVariableTime.csv")
+)
+
+write_csv(
+  failed_models,
+  file.path(save_dir, "Failed_models.csv")
+)
+
+write_csv(
+  sleep_summary,
+  file.path(save_dir, "Sleep_descriptive_statistics.csv")
+)
+
+cat("\nDone. Results saved to:\n", save_dir, "\n")
+```
+
+# 12. How to report FDR correction
+
+For reporting, the recommended primary mediation-level correction is:
+
+- `ACME_P_FDR_by_sleepvar_time`
+
+This treats one sleep variable at one wave as a family of mediation tests across the selected p-factor outcomes. This matches the triangular analysis plan: for example, `sleepdisturb1_p_0y` is tested against multiple later/current outcomes.
+
+Use these as sensitivity analyses:
+
+- `ACME_P_noExtraFDR_afterGAMSelection`: liberal, because only the upstream GAM outcomes were FDR-selected.
+- `ACME_P_FDR_by_sleepvar`: more conservative, within each sleep variable across all mediator waves and outcomes.
+- `ACME_P_FDR_global`: most conservative, across all mediation tests.
+
+# 13. Session information
+
+```{r session-info}
+sessionInfo()
+```

@@ -1,0 +1,623 @@
+---
+title: "SESgap mediation"
+author: "shirley"
+date: "2026-06-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+############################################################
+## SESgap → Brain Network → p factor mediation
+## Only test outcomes significant in previous SESgap GAM results
+############################################################
+
+
+library(dplyr)
+library(tidyr)
+library(readr)
+library(mgcv)
+library(mediation)
+select <- dplyr::select
+filter <- dplyr::filter
+
+set.seed(20260425)
+
+############################################################
+## 0. User settings
+############################################################
+
+## Select the SES measure.
+#SES_name <- "INR"
+#SES_name <- "Edu"
+SES_name <- "ADI"
+
+############################################################
+## Set the tail percentage to 20, 25, or 30.
+############################################################
+
+top_n <- 30 
+#20 ,25, 30
+
+top_tag <- paste0("top", top_n)
+group_tag <- paste0("high", top_n) ## or low
+
+############################################################
+## Switch 1:
+## Adjust the outcome model for baseline p factor when enabled.
+##
+## TRUE:
+## Adjust follow-up outcomes for the corresponding baseline score.
+## The estimates describe associations conditional on baseline p factor.
+##
+## FALSE:
+## Use follow-up outcome levels without baseline p-factor adjustment.
+############################################################
+
+USE_BASELINE_OUTCOME_CONTROL <- FALSE
+# USE_BASELINE_OUTCOME_CONTROL <- TRUE
+
+############################################################
+## Switch 2:
+## Adjust for observed SES in both mediation models when enabled.
+##
+## TRUE:
+## Include observed SES in both models.
+##
+## FALSE:
+## Omit observed SES in both models.
+############################################################
+
+USE_TRUE_SES_CONTROL <- TRUE
+
+############################################################
+## Switch 3:
+## Restrict mediation to outcomes that pass the GAM FDR threshold.
+############################################################
+
+USE_GAM_SIGNIFICANT_OUTCOMES_ONLY <- TRUE
+GAM_FDR_THRESHOLD <- 0.05
+
+############################################################
+## Path settings
+############################################################
+
+project_dir <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap"
+
+############################################################
+## Use the tail percentage to resolve input and output paths.
+############################################################
+
+topolabel_dir <- file.path(
+  project_dir,
+  "medianAnalysis/only_inHighRisk/topoLabel",
+  top_tag
+)
+
+atlas_root_dir <- file.path(
+  project_dir,
+  "medianAnalysis/only_inHighRisk/atlasLoadingSum/new",
+  top_tag
+)
+
+gam_result_root_dir <- file.path(
+  project_dir,
+  "ECNP2026/step03_SESgap/results_new",
+  top_tag
+)
+
+output_root_dir <- file.path(
+  project_dir,
+  "medianAnalysis/only_inHighRisk/results_new",
+  top_tag,
+  "mediation_withSESgap_sig/Yeo17"
+)
+
+############################################################
+## SES-specific settings
+############################################################
+
+if (SES_name == "INR") {
+  
+  topolabel_file <- file.path(
+    topolabel_dir,
+    paste0("topoLabel_INR_", group_tag, "_General_withSESgap_merged_pfactor4y.csv")
+  )
+  
+  atlas_dir <- file.path(atlas_root_dir, "INR")
+  
+  true_ses_var <- "adjIncome"
+  
+} else if (SES_name == "Edu") {
+  
+  topolabel_file <- file.path(
+    topolabel_dir,
+    paste0("topoLabel_Edu_", group_tag, "_General_withSESgap_merged_pfactor4y_matched.csv")
+  )
+  
+  atlas_dir <- file.path(atlas_root_dir, "Edu")
+  
+  true_ses_var <- "meanParentEdu"
+  
+} else if (SES_name == "ADI") {
+  
+  topolabel_file <- file.path(
+    topolabel_dir,
+    paste0("topoLabel_ADI_", group_tag, "_General_withSESgap_merged_pfactor4y.csv")
+  )
+  
+  atlas_dir <- file.path(atlas_root_dir, "ADI")
+  
+  true_ses_var <- "reshist_addr1_adi_perc"
+  
+} else {
+  
+  stop("Unknown SES_name. Please use INR, Edu, or ADI.")
+}
+
+baseline_tag_gam <- ifelse(
+  USE_BASELINE_OUTCOME_CONTROL,
+  "withBaselinePfactor",
+  "withoutBaselinePfactor"
+)
+
+gam_result_file <- file.path(
+  gam_result_root_dir,
+  paste0("SESgap_", SES_name, '_', group_tag, '_results'),
+  paste0("SESgap_pfactor_lm_gam_", baseline_tag_gam, ".csv")
+)
+
+true_ses_tag <- ifelse(USE_TRUE_SES_CONTROL, "withTrueSES", "withoutTrueSES")
+baseline_tag_out <- ifelse(USE_BASELINE_OUTCOME_CONTROL, "withBaselineOutcome", "withoutBaselineOutcome")
+
+save_dir <- file.path(
+  output_root_dir,
+  if (startsWith(group_tag, "low")) paste0(SES_name, "_", group_tag) else SES_name,
+  paste0("GAMselected_", baseline_tag_out, "_", true_ses_tag)
+)
+
+if (!dir.exists(save_dir)) {
+  dir.create(save_dir, recursive = TRUE)
+}
+
+cat("SES_name:", SES_name, "\n")
+cat("Top setting:", top_tag, "\n")
+cat("Group tag:", group_tag, "\n")
+cat("Topolabel file:", topolabel_file, "\n")
+cat("Atlas dir:", atlas_dir, "\n")
+cat("True SES variable:", true_ses_var, "\n")
+cat("GAM result file:", gam_result_file, "\n")
+cat("Save dir:", save_dir, "\n")
+
+```
+
+```{r}
+############################################################
+## 1. Read behavioral data
+############################################################
+
+df_behav <- read.csv(topolabel_file)
+
+if (!"SESgap" %in% colnames(df_behav)) {
+  stop("SESgap variable is missing in topolabel file.")
+}
+
+if (USE_TRUE_SES_CONTROL && !true_ses_var %in% colnames(df_behav)) {
+  stop(paste0("True SES variable is missing: ", true_ses_var))
+}
+
+## X variable: SESgap
+df_behav$SESgap_X <- df_behav$SESgap
+
+## Covariate: true observed SES
+if (USE_TRUE_SES_CONTROL) {
+  df_behav$True_SES <- df_behav[[true_ses_var]]
+}
+
+```
+
+```{r}
+############################################################
+## 2. Read 17-network atlas loading sum
+############################################################
+
+# Accept the archived layout and the layouts written by the extraction scripts.
+network_stem <- paste0(SES_name, "_", group_tag)
+suffixes <- if (SES_name == "Edu") c("_matched", "") else c("", "_matched")
+network_names <- paste0(network_stem, suffixes, "_AtlasLoading10k_Sum_17Networks.csv")
+atlas_base <- file.path(project_dir, "medianAnalysis/only_inHighRisk/atlasLoadingSum")
+network_dirs <- c(atlas_dir, file.path(atlas_base, "new", group_tag, SES_name),
+                  file.path(atlas_base, group_tag, SES_name, group_tag),
+                  file.path(atlas_base, group_tag, SES_name, paste0(group_tag, "_matched")))
+network_candidates <- as.vector(outer(network_dirs, network_names, file.path))
+network_file <- network_candidates[file.exists(network_candidates)][1]
+if (is.na(network_file)) stop("No participant-indexed network table found for ", network_stem)
+# Align network rows by subject ID before fitting any mediation model.
+network <- read.csv(network_file)
+network_columns <- paste0("Network", seq_len(17))
+stopifnot("subject_id" %in% names(df_behav),
+          all(c("subject_id", network_columns) %in% names(network)))
+valid_ids <- function(ids) {
+  !anyNA(ids) && all(nzchar(trimws(ids))) && !anyDuplicated(ids)
+}
+if (!valid_ids(df_behav$subject_id) || !valid_ids(network$subject_id)) {
+  stop("Expected unique, nonmissing participant IDs in both input tables.")
+}
+network_rows <- match(df_behav$subject_id, network$subject_id)
+if (anyNA(network_rows) || nrow(network) != nrow(df_behav)) {
+  stop("The behavioral and network tables contain different participant IDs.")
+}
+df_network <- network[network_rows, network_columns, drop = FALSE]
+
+```
+
+```{r}
+############################################################
+## 3. Construct mediators: 17 networks
+############################################################
+
+df_network_17 <- df_network
+colnames(df_network_17) <- paste0("Network", 1:17)
+
+df_mediator <- df_network_17
+
+mediator_info <- data.frame(
+  Mediator = colnames(df_mediator),
+  Mediator_Type = c(
+    rep("Network17", ncol(df_network_17))
+  )
+)
+
+print(mediator_info)
+
+```
+
+```{r}
+############################################################
+## 4. Build all outcome table
+############################################################
+
+timepoints <- c("0y", "1y", "2y", "3y", "4y")
+domains <- c("general", "EXT", "ADHD", "INT")
+
+make_outcome_table <- function(domain) {
+  outcome_vars <- paste0(domain, "_", timepoints)
+  baseline_var <- paste0(domain, "_0y")
+  
+  data.frame(
+    Domain = domain,
+    Timepoint = timepoints,
+    Outcome = outcome_vars,
+    Baseline_Control = c(NA, rep(baseline_var, 4)),
+    stringsAsFactors = FALSE
+  )
+}
+
+all_outcome_table <- bind_rows(
+  lapply(domains, make_outcome_table)
+)
+
+all_outcome_table <- all_outcome_table %>%
+  filter(Outcome %in% colnames(df_behav))
+
+```
+
+```{r}
+############################################################
+## 5. Select GAM-significant outcomes
+############################################################
+
+if (USE_GAM_SIGNIFICANT_OUTCOMES_ONLY) {
+  
+  gam_df <- read.csv(gam_result_file)
+  
+  selected_gam_outcomes <- gam_df %>%
+    filter(Model == "gam") %>%
+    filter(p_fdr_by_domain_timepoints <= GAM_FDR_THRESHOLD) %>%
+    select(Domain, Timepoint, Outcome, estimate, p.value, p_fdr_by_domain_timepoints) %>%
+    distinct()
+  
+  if (nrow(selected_gam_outcomes) == 0) {
+    stop("No GAM-significant outcomes found. Nothing to mediate.")
+  }
+  
+  selected_outcome_table <- all_outcome_table %>%
+    inner_join(
+      selected_gam_outcomes %>% select(Outcome),
+      by = "Outcome"
+    ) %>%
+    left_join(
+      selected_gam_outcomes,
+      by = c("Domain", "Timepoint", "Outcome")
+    )
+  
+} else {
+  
+  selected_outcome_table <- all_outcome_table
+}
+
+write.csv(
+  selected_outcome_table,
+  file.path(save_dir, "Selected_outcomes_from_GAM.csv"),
+  row.names = FALSE
+)
+
+cat("\nSelected outcomes for mediation:\n")
+print(selected_outcome_table)
+
+```
+
+```{r}
+############################################################
+## Helper: decide effective baseline
+############################################################
+
+get_effective_baseline <- function(baseline_var, use_baseline_control = TRUE) {
+  if (!use_baseline_control) {
+    return(NULL)
+  }
+  if (is.na(baseline_var) || is.null(baseline_var)) {
+    return(NULL)
+  }
+  return(baseline_var)
+}
+
+```
+
+```{r}
+############################################################
+## 6. Mediation function
+############################################################
+
+run_sesgap_network_mediation <- function(
+    mediator_name,
+    outcome_var,
+    baseline_var = NULL,
+    df_behav,
+    df_mediator,
+    sims = 1000,
+    use_true_ses_control = TRUE
+) {
+  
+  tmp_df <- df_behav
+  
+  tmp_df$Mediator_Value <- as.numeric(df_mediator[[mediator_name]])
+  tmp_df$outcome <- tmp_df[[outcome_var]]
+  
+  if (!is.null(baseline_var)) {
+    tmp_df$baseline_outcome <- tmp_df[[baseline_var]]
+  }
+  
+  needed_vars <- c("SESgap_X", "Mediator_Value", "outcome", "age", "sex", "motion", "site_id")
+  
+  if (!is.null(baseline_var)) {
+    needed_vars <- c(needed_vars, "baseline_outcome")
+  }
+  
+  if (use_true_ses_control) {
+    needed_vars <- c(needed_vars, "True_SES")
+  }
+  
+  tmp_df <- tmp_df %>%
+    drop_na(all_of(needed_vars)) %>%
+    filter(if_all(all_of(setdiff(needed_vars, c("sex", "site_id"))), is.finite))
+  
+  tmp_df$sex <- as.factor(tmp_df$sex)
+  tmp_df$site_id <- as.factor(tmp_df$site_id)
+  tmp_df <- droplevels(tmp_df)
+  if (nrow(tmp_df) < 5L || nlevels(tmp_df$sex) < 2L || nlevels(tmp_df$site_id) < 2L ||
+      length(unique(tmp_df$age)) < 4L) {
+    message("Skip ", outcome_var, " / ", mediator_name, ": insufficient covariate variation.")
+    return(NULL)
+  }
+  
+  if (any(vapply(tmp_df[setdiff(needed_vars, c("sex", "site_id"))], function(x) sd(x) == 0, logical(1)))) {
+    message("Skip ", outcome_var, " / ", mediator_name, ": constant numeric variable.")
+    return(NULL)
+  }
+
+  tmp_df <- tmp_df %>%
+    mutate(
+      SESgap_z = scale(SESgap_X)[, 1],
+      Mediator_z = scale(Mediator_Value)[, 1],
+      outcome_z = scale(outcome)[, 1],
+      motion_z = scale(motion)[, 1]
+    )
+  
+  if (!is.null(baseline_var)) {
+    tmp_df$baseline_z <- scale(tmp_df$baseline_outcome)[, 1]
+  }
+  
+  if (use_true_ses_control) {
+    tmp_df$True_SES_z <- scale(tmp_df$True_SES)[, 1]
+  }
+  
+  ##########################################################
+  ## a path: SESgap → mediator
+  ##########################################################
+  
+  if (use_true_ses_control) {
+    mediator_formula <- Mediator_z ~ SESgap_z + True_SES_z + splines::ns(age, df = 3) + sex + motion_z + site_id
+  } else {
+    mediator_formula <- Mediator_z ~ SESgap_z + splines::ns(age, df = 3) + sex + motion_z + site_id
+  }
+  
+  mediator_model <- lm(mediator_formula, data = tmp_df)
+  
+  ##########################################################
+  ## b/c' path: SESgap + mediator → outcome
+  ##########################################################
+  
+  if (is.null(baseline_var)) {
+    
+    if (use_true_ses_control) {
+      outcome_formula <- outcome_z ~ SESgap_z + Mediator_z + True_SES_z + splines::ns(age, df = 3) + sex + motion_z + site_id
+    } else {
+      outcome_formula <- outcome_z ~ SESgap_z + Mediator_z + splines::ns(age, df = 3) + sex + motion_z + site_id
+    }
+    
+  } else {
+    
+    if (use_true_ses_control) {
+      outcome_formula <- outcome_z ~ SESgap_z + Mediator_z + baseline_z + True_SES_z + splines::ns(age, df = 3) + sex + motion_z + site_id
+    } else {
+      outcome_formula <- outcome_z ~ SESgap_z + Mediator_z + baseline_z + splines::ns(age, df = 3) + sex + motion_z + site_id
+    }
+  }
+  
+  outcome_model <- lm(outcome_formula, data = tmp_df)
+  if (anyNA(coef(mediator_model)) || anyNA(coef(outcome_model)) ||
+      df.residual(mediator_model) <= 0L || df.residual(outcome_model) <= 0L) {
+    message("Skip ", outcome_var, " / ", mediator_name, ": rank-deficient or saturated model.")
+    return(NULL)
+  }
+  
+  med_fit <- mediate(
+    model.m = mediator_model,
+    model.y = outcome_model,
+    treat = "SESgap_z",
+    mediator = "Mediator_z",
+    boot = FALSE,
+    sims = sims
+  )
+  
+  med_sum <- summary(med_fit)
+  
+  result <- data.frame(
+    Outcome = outcome_var,
+    Baseline_Control = ifelse(is.null(baseline_var), NA, baseline_var),
+    Mediator = mediator_name,
+    N = nrow(tmp_df),
+    
+    ACME = med_sum$d0,
+    ACME_CI_low = med_sum$d0.ci[1],
+    ACME_CI_high = med_sum$d0.ci[2],
+    ACME_P = med_sum$d0.p,
+    
+    ADE = med_sum$z0,
+    ADE_CI_low = med_sum$z0.ci[1],
+    ADE_CI_high = med_sum$z0.ci[2],
+    ADE_P = med_sum$z0.p,
+    
+    Total_Effect = med_sum$tau.coef,
+    Total_Effect_CI_low = med_sum$tau.ci[1],
+    Total_Effect_CI_high = med_sum$tau.ci[2],
+    Total_Effect_P = med_sum$tau.p,
+    
+    Prop_Mediated = med_sum$n0,
+    Prop_Mediated_CI_low = med_sum$n0.ci[1],
+    Prop_Mediated_CI_high = med_sum$n0.ci[2],
+    Prop_Mediated_P = med_sum$n0.p,
+    
+    Use_Baseline_Outcome_Control = USE_BASELINE_OUTCOME_CONTROL,
+    Use_True_SES_Control = use_true_ses_control,
+    True_SES_Var = ifelse(use_true_ses_control, true_ses_var, NA)
+  )
+  
+  return(result)
+}
+
+```
+
+```{r}
+############################################################
+## 7. Run mediation only for selected outcomes
+############################################################
+
+mediation_results <- list()
+
+for (k in seq_len(nrow(selected_outcome_table))) {
+  
+  outcome_var <- selected_outcome_table$Outcome[k]
+  baseline_var <- selected_outcome_table$Baseline_Control[k]
+  domain_name <- selected_outcome_table$Domain[k]
+  timepoint_name <- selected_outcome_table$Timepoint[k]
+  
+  if (!outcome_var %in% colnames(df_behav)) {
+    cat("Skip missing outcome:", outcome_var, "\n")
+    next
+  }
+  
+  if (USE_BASELINE_OUTCOME_CONTROL && !is.na(baseline_var) && !baseline_var %in% colnames(df_behav)) {
+    cat("Skip because baseline missing:", baseline_var, "\n")
+    next
+  }
+  
+  baseline_arg <- get_effective_baseline(
+    baseline_var = baseline_var,
+    use_baseline_control = USE_BASELINE_OUTCOME_CONTROL
+  )
+  
+  for (mediator_name in colnames(df_mediator)) {
+    
+    cat("Mediation:", outcome_var, mediator_name, "\n")
+    
+    tmp_res <- run_sesgap_network_mediation(
+      mediator_name = mediator_name,
+      outcome_var = outcome_var,
+      baseline_var = baseline_arg,
+      df_behav = df_behav,
+      df_mediator = df_mediator,
+      sims = 1000,
+      use_true_ses_control = USE_TRUE_SES_CONTROL
+    )
+    
+    if (is.null(tmp_res)) next
+    tmp_res$Domain <- domain_name
+    tmp_res$Timepoint <- timepoint_name
+    tmp_res$Analysis_Type <- "GAM_selected_SESgap_network_mediation"
+    
+    if ("estimate" %in% colnames(selected_outcome_table)) {
+      tmp_res$GAM_Estimate <- selected_outcome_table$estimate[k]
+      tmp_res$GAM_P <- selected_outcome_table$p.value[k]
+      tmp_res$GAM_P_FDR_by_domain_timepoints <- selected_outcome_table$p_fdr_by_domain_timepoints[k]
+    }
+    
+    mediation_results[[paste0(outcome_var, "_", mediator_name)]] <- tmp_res
+  }
+}
+
+mediation_results <- bind_rows(mediation_results)
+if (nrow(mediation_results) == 0L) stop("No estimable results for mediation_results.")
+
+mediation_results <- mediation_results %>%
+  left_join(mediator_info, by = "Mediator") %>%
+  group_by(Domain, Timepoint, Mediator_Type) %>%
+  mutate(
+    ACME_P_FDR = p.adjust(ACME_P, method = "fdr"),
+    ADE_P_FDR = p.adjust(ADE_P, method = "fdr"),
+    Total_Effect_P_FDR = p.adjust(Total_Effect_P, method = "fdr")
+  ) %>%
+  ungroup()
+
+```
+
+```{r}
+############################################################
+## 8. Significant mediation
+############################################################
+
+sig_mediation_results <- mediation_results %>%
+  filter(ACME_P_FDR < 0.05) %>%
+  arrange(Domain, Timepoint, Mediator_Type, ACME_P_FDR)
+
+cat("\nSignificant mediation results:\n")
+print(sig_mediation_results)
+
+```
+
+```{r}
+############################################################
+## 9. Save results
+############################################################
+
+write.csv(mediator_info, file.path(save_dir, "Mediator_info.csv"), row.names = FALSE)
+
+write.csv(mediation_results, file.path(save_dir, "GAM_selected_mediation_results.csv"), row.names = FALSE)
+
+write.csv(sig_mediation_results, file.path(save_dir, "Significant_GAM_selected_mediation_results.csv"), row.names = FALSE)
+
+cat("\nDone.\n")
+cat("Results saved to:", save_dir, "\n")
+
+```
+

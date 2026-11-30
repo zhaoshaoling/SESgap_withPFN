@@ -1,0 +1,586 @@
+---
+title: "Associations of baseline SES with p factor across waves"
+author: "shirley"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(broom)
+library(mgcv)
+library(readr)
+
+select <- dplyr::select
+filter <- dplyr::filter
+```
+
+# 1. Parameters and paths
+
+```{r settings}
+base_path <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap/ECNP2026/step03_SESgap"
+
+SES_name <- "ADI"       # "INR" / "Edu" / "ADI"
+group_name <- "high"    # "high" / "low"
+top_n <- 25             # 20 / 25 / 30
+
+top_folder <- paste0("top", top_n)
+group_tag <- paste0(group_name, top_n)
+
+baseline_ses_map <- c(
+  INR = "adjIncome",
+  Edu = "meanParentEdu",
+  ADI = "reshist_addr1_adi_perc"
+)
+
+if (!SES_name %in% names(baseline_ses_map)) {
+  stop("SES_name must be INR, Edu, or ADI.")
+}
+
+baseline_ses_var <- unname(baseline_ses_map[[SES_name]])
+
+data_file <- paste0(
+  "topoLabel_", SES_name, "_", group_tag,
+  "_General_withSESgap_merged_pfactor4y.csv"
+)
+
+data_path <- file.path(
+  base_path,
+  "topoLabel_used",
+  top_folder,
+  data_file
+)
+
+save_dir <- file.path(
+  base_path,
+  "SES_results_new",
+  top_folder,
+  paste0("BaselineSES_", SES_name, "_", group_tag, "_results")
+)
+
+dir.create(save_dir, recursive = TRUE, showWarnings = FALSE)
+
+if (!file.exists(data_path)) {
+  stop("Input file not found: ", data_path)
+}
+
+CONTROL_BASELINE_PFACTOR <- FALSE
+# CONTROL_BASELINE_PFACTOR <- TRUE
+
+MIN_COMPLETE_N <- 20
+
+domains <- c("general", "EXT", "ADHD", "INT")
+timepoints <- c("0y", "1y", "2y", "3y", "4y")
+```
+
+# 2. Helper functions
+
+```{r helpers}
+safe_z <- function(x) {
+  x <- suppressWarnings(as.numeric(x))
+  x[!is.finite(x)] <- NA_real_
+  x_sd <- sd(x, na.rm = TRUE)
+
+  if (is.na(x_sd) || x_sd == 0) {
+    return(rep(NA_real_, length(x)))
+  }
+
+  as.numeric(scale(x))
+}
+
+get_outcome_name <- function(domain, tp, df_colnames) {
+  candidate <- paste0(domain, "_", tp)
+
+  if (candidate %in% df_colnames) {
+    return(candidate)
+  }
+
+  if (tp == "0y") {
+    if (domain == "general" && "General" %in% df_colnames) return("General")
+    if (domain == "EXT" && "Ext" %in% df_colnames) return("Ext")
+    if (domain == "ADHD" && "ADHD" %in% df_colnames) return("ADHD")
+    if (domain == "INT" && "Int" %in% df_colnames) return("Int")
+  }
+
+  NA_character_
+}
+
+clean_model_data <- function(dat, model_vars) {
+  dat2 <- dat %>% drop_na(all_of(model_vars))
+
+  numeric_vars <- model_vars[
+    model_vars %in% colnames(dat2) &
+      vapply(dat2[model_vars], is.numeric, logical(1))
+  ]
+
+  if (length(numeric_vars) > 0) {
+    dat2 <- dat2 %>%
+      filter(if_all(all_of(numeric_vars), ~ is.finite(.x)))
+  }
+
+  droplevels(dat2)
+}
+```
+
+# 3. Read and preprocess data
+
+```{r read-data}
+df <- readr::read_csv(
+  data_path,
+  show_col_types = FALSE,
+  na = c("", "NA", "N/A", ".", "-999", "-9999")
+)
+
+required_vars <- c(
+  baseline_ses_var,
+  "age",
+  "sex",
+  "motion",
+  "site_id"
+)
+
+missing_required <- setdiff(required_vars, colnames(df))
+
+if (length(missing_required) > 0) {
+  stop(
+    paste0(
+      "Missing required variables: ",
+      paste(missing_required, collapse = ", ")
+    )
+  )
+}
+
+if (!is.numeric(df[[baseline_ses_var]])) {
+  converted_ses <- suppressWarnings(as.numeric(df[[baseline_ses_var]]))
+
+  if (sum(!is.na(converted_ses)) == 0) {
+    stop("Baseline SES cannot be converted to numeric: ", baseline_ses_var)
+  }
+
+  df[[baseline_ses_var]] <- converted_ses
+}
+
+baseline_ses_term <- paste0(baseline_ses_var, "_z")
+df[[baseline_ses_term]] <- safe_z(df[[baseline_ses_var]])
+
+df <- df %>%
+  mutate(
+    age_z = safe_z(age),
+    motion_z = safe_z(motion),
+    sex = as.factor(sex),
+    site_id = as.factor(site_id)
+  )
+
+if (all(is.na(df[[baseline_ses_term]]))) {
+  stop("Baseline SES has zero variance or is entirely missing.")
+}
+
+cat("Predictor:", baseline_ses_var, "\n")
+cat("Predictor term:", baseline_ses_term, "\n")
+cat("Rows:", nrow(df), "\n")
+```
+
+# 4. Fit one linear model
+
+```{r lm-function}
+run_one_lm <- function(
+    domain,
+    tp,
+    df,
+    predictor_term,
+    predictor_var,
+    control_baseline_pfactor = TRUE,
+    min_complete_n = 20
+) {
+  outcome_var <- get_outcome_name(domain, tp, colnames(df))
+  baseline_var <- get_outcome_name(domain, "0y", colnames(df))
+
+  if (is.na(outcome_var) || !outcome_var %in% colnames(df)) {
+    message("Skip missing outcome: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  tmp_df <- df
+  tmp_df$outcome_z <- safe_z(tmp_df[[outcome_var]])
+
+  model_terms <- c(
+    predictor_term,
+    "age_z",
+    "sex",
+    "motion_z",
+    "site_id"
+  )
+
+  baseline_control_used <- FALSE
+  baseline_pfactor_var <- NA_character_
+
+  if (tp != "0y" && control_baseline_pfactor) {
+    if (is.na(baseline_var) || !baseline_var %in% colnames(df)) {
+      message("Skip because baseline p factor is missing: ", domain)
+      return(NULL)
+    }
+
+    tmp_df$baseline_pfactor_z <- safe_z(tmp_df[[baseline_var]])
+
+    model_terms <- c(
+      predictor_term,
+      "baseline_pfactor_z",
+      "age_z",
+      "sex",
+      "motion_z",
+      "site_id"
+    )
+
+    baseline_control_used <- TRUE
+    baseline_pfactor_var <- baseline_var
+  }
+
+  formula_lm <- as.formula(
+    paste("outcome_z ~", paste(model_terms, collapse = " + "))
+  )
+
+  tmp_df2 <- clean_model_data(
+    tmp_df,
+    all.vars(formula_lm)
+  )
+
+  if (nrow(tmp_df2) < min_complete_n) {
+    message("Skip due to small N: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  categorical_terms <- tmp_df2[c("sex", "site_id")]
+  one_level <- vapply(categorical_terms, function(x) is.factor(x) && nlevels(x) < 2L,
+                     logical(1))
+  if (any(one_level)) {
+    message("Skip ", domain, "_", tp, ": fewer than two levels for ",
+            paste(names(categorical_terms)[one_level], collapse = ", "))
+    return(NULL)
+  }
+
+  if (sd(tmp_df2[[predictor_term]], na.rm = TRUE) == 0) {
+    message("Skip due to zero predictor variance: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  fit <- lm(formula_lm, data = tmp_df2)
+
+  broom::tidy(fit, conf.int = TRUE) %>%
+    filter(term == predictor_term) %>%
+    mutate(
+      Model = "lm",
+      Predictor = predictor_var,
+      Predictor_Term = predictor_term,
+      Domain = domain,
+      Timepoint = tp,
+      Outcome = outcome_var,
+      N = nrow(tmp_df2),
+      Control_Baseline_Pfactor = baseline_control_used,
+      Baseline_Pfactor_Var = baseline_pfactor_var,
+      Formula = paste(deparse(formula_lm), collapse = "")
+    ) %>%
+    select(
+      Model,
+      Predictor,
+      Predictor_Term,
+      Domain,
+      Timepoint,
+      Outcome,
+      N,
+      Control_Baseline_Pfactor,
+      Baseline_Pfactor_Var,
+      term,
+      estimate,
+      std.error,
+      statistic,
+      p.value,
+      conf.low,
+      conf.high,
+      Formula
+    )
+}
+```
+
+# 5. Fit one generalized additive model
+
+```{r gam-function}
+run_one_gam <- function(
+    domain,
+    tp,
+    df,
+    predictor_term,
+    predictor_var,
+    control_baseline_pfactor = TRUE,
+    min_complete_n = 20
+) {
+  outcome_var <- get_outcome_name(domain, tp, colnames(df))
+  baseline_var <- get_outcome_name(domain, "0y", colnames(df))
+
+  if (is.na(outcome_var) || !outcome_var %in% colnames(df)) {
+    message("Skip missing outcome: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  tmp_df <- df
+  tmp_df$outcome_z <- safe_z(tmp_df[[outcome_var]])
+
+  model_terms <- c(
+    predictor_term,
+    "s(age_z, k = 3)",
+    "sex",
+    "motion_z",
+    "site_id"
+  )
+
+  baseline_control_used <- FALSE
+  baseline_pfactor_var <- NA_character_
+
+  if (tp != "0y" && control_baseline_pfactor) {
+    if (is.na(baseline_var) || !baseline_var %in% colnames(df)) {
+      message("Skip because baseline p factor is missing: ", domain)
+      return(NULL)
+    }
+
+    tmp_df$baseline_pfactor_z <- safe_z(tmp_df[[baseline_var]])
+
+    model_terms <- c(
+      predictor_term,
+      "baseline_pfactor_z",
+      "s(age_z, k = 3)",
+      "sex",
+      "motion_z",
+      "site_id"
+    )
+
+    baseline_control_used <- TRUE
+    baseline_pfactor_var <- baseline_var
+  }
+
+  formula_gam <- as.formula(
+    paste("outcome_z ~", paste(model_terms, collapse = " + "))
+  )
+
+  tmp_df2 <- clean_model_data(
+    tmp_df,
+    all.vars(formula_gam)
+  )
+
+  if (nrow(tmp_df2) < min_complete_n) {
+    message("Skip due to small N: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  categorical_terms <- tmp_df2[c("sex", "site_id")]
+  one_level <- vapply(categorical_terms, function(x) is.factor(x) && nlevels(x) < 2L,
+                     logical(1))
+  if (any(one_level)) {
+    message("Skip ", domain, "_", tp, ": fewer than two levels for ",
+            paste(names(categorical_terms)[one_level], collapse = ", "))
+    return(NULL)
+  }
+
+  if (sd(tmp_df2[[predictor_term]], na.rm = TRUE) == 0) {
+    message("Skip due to zero predictor variance: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  fit <- mgcv::gam(
+    formula_gam,
+    data = tmp_df2,
+    method = "REML"
+  )
+
+  param_table <- summary(fit)$p.table
+
+  if (!predictor_term %in% rownames(param_table)) {
+    message(predictor_term, " not found in GAM table: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  estimate <- param_table[predictor_term, "Estimate"]
+  std_error <- param_table[predictor_term, "Std. Error"]
+  statistic <- param_table[predictor_term, "t value"]
+  p_value <- param_table[predictor_term, "Pr(>|t|)"]
+
+  conf_low <- estimate - qt(0.975, df = fit$df.residual) * std_error
+  conf_high <- estimate + qt(0.975, df = fit$df.residual) * std_error
+
+  tibble(
+    Model = "gam",
+    Predictor = predictor_var,
+    Predictor_Term = predictor_term,
+    Domain = domain,
+    Timepoint = tp,
+    Outcome = outcome_var,
+    N = nrow(tmp_df2),
+    Control_Baseline_Pfactor = baseline_control_used,
+    Baseline_Pfactor_Var = baseline_pfactor_var,
+    term = predictor_term,
+    estimate = estimate,
+    std.error = std_error,
+    statistic = statistic,
+    p.value = p_value,
+    conf.low = conf_low,
+    conf.high = conf_high,
+    Formula = paste(deparse(formula_gam), collapse = "")
+  )
+}
+```
+
+# 6. Fit all models
+
+```{r run-models}
+model_grid <- expand.grid(
+  Domain = domains,
+  Timepoint = timepoints,
+  stringsAsFactors = FALSE
+)
+
+lm_results <- model_grid %>%
+  pmap_dfr(function(Domain, Timepoint) {
+    run_one_lm(
+      domain = Domain,
+      tp = Timepoint,
+      df = df,
+      predictor_term = baseline_ses_term,
+      predictor_var = baseline_ses_var,
+      control_baseline_pfactor = CONTROL_BASELINE_PFACTOR,
+      min_complete_n = MIN_COMPLETE_N
+    )
+  })
+
+gam_results <- model_grid %>%
+  pmap_dfr(function(Domain, Timepoint) {
+    run_one_gam(
+      domain = Domain,
+      tp = Timepoint,
+      df = df,
+      predictor_term = baseline_ses_term,
+      predictor_var = baseline_ses_var,
+      control_baseline_pfactor = CONTROL_BASELINE_PFACTOR,
+      min_complete_n = MIN_COMPLETE_N
+    )
+  })
+```
+
+# 7. Apply FDR correction
+
+```{r fdr}
+if (nrow(lm_results) == 0L || nrow(gam_results) == 0L) {
+  stop("No estimable LM or GAM results for the selected subgroup.")
+}
+
+lm_results <- lm_results %>%
+  group_by(Domain) %>%
+  mutate(
+    p_fdr_by_domain_timepoints = p.adjust(p.value, method = "fdr")
+  ) %>%
+  ungroup() %>%
+  mutate(
+    p_fdr_all = p.adjust(p.value, method = "fdr")
+  )
+
+gam_results <- gam_results %>%
+  group_by(Domain) %>%
+  mutate(
+    p_fdr_by_domain_timepoints = p.adjust(p.value, method = "fdr")
+  ) %>%
+  ungroup() %>%
+  mutate(
+    p_fdr_all = p.adjust(p.value, method = "fdr")
+  )
+
+all_results <- bind_rows(lm_results, gam_results)
+```
+
+# 8. Export results
+
+```{r save-results}
+baseline_tag <- ifelse(
+  CONTROL_BASELINE_PFACTOR,
+  "withBaselinePfactor",
+  "withoutBaselinePfactor"
+)
+
+file_prefix <- paste0(
+  "BaselineSES_",
+  SES_name,
+  "_pfactor_"
+)
+
+write_csv(
+  lm_results,
+  file.path(
+    save_dir,
+    paste0(file_prefix, "lm_", baseline_tag, ".csv")
+  )
+)
+
+write_csv(
+  gam_results,
+  file.path(
+    save_dir,
+    paste0(file_prefix, "gam_", baseline_tag, ".csv")
+  )
+)
+
+write_csv(
+  all_results,
+  file.path(
+    save_dir,
+    paste0(file_prefix, "lm_gam_", baseline_tag, ".csv")
+  )
+)
+
+analysis_settings <- tibble(
+  SES_name = SES_name,
+  Baseline_SES_Variable = baseline_ses_var,
+  Baseline_SES_Term = baseline_ses_term,
+  Group = group_name,
+  Top_N = top_n,
+  Control_Baseline_Pfactor = CONTROL_BASELINE_PFACTOR,
+  Minimum_Complete_N = MIN_COMPLETE_N,
+  Data_Path = data_path,
+  Save_Directory = save_dir
+)
+
+write_csv(
+  analysis_settings,
+  file.path(save_dir, "Analysis_settings.csv")
+)
+```
+
+# 9. Print significant results
+
+```{r print-results}
+cat("\nLM significant results:\n")
+
+print(
+  lm_results %>%
+    filter(p_fdr_by_domain_timepoints < 0.05) %>%
+    arrange(Domain, Timepoint)
+)
+
+cat("\nGAM significant results:\n")
+
+print(
+  gam_results %>%
+    filter(p_fdr_by_domain_timepoints < 0.05) %>%
+    arrange(Domain, Timepoint)
+)
+
+cat("\nDone. Results saved to:\n")
+cat(save_dir, "\n")
+```
+
+# 10. Session information
+
+```{r session-info}
+sessionInfo()
+```

@@ -1,0 +1,639 @@
+---
+title: "ABCD Parent-Reported Screen Time 数据整理"
+author: "shaoling"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+# 1. 研究目的
+
+本脚本用于处理 ABCD 家长报告的 Screen Time Questionnaire 文件 `nt_p_stq_used.csv`，实现：
+
+1. 计算每名被试在 baseline、1-year、2-year、3-year 和 4-year follow-up 的工作日、周末日、每周总屏幕时间和平均每日屏幕时间；
+2. 将长表转换为宽表；
+3. 输出清洗后的长表、完整宽表和仅包含每周总时长的简化宽表。
+
+所有时间统一换算为小时。
+
+**注意：**本脚本严格按照当前指定变量计算：baseline/1-year 使用 `screentime1_p_*` 和 `screentime2_p_*`；2/3/4-year 使用 `screentime_1_wkdy_*_p` 和 `screentime_1_wknd_*_p`。如果后续确认 `screentime_1` 只是某一类屏幕活动而非总体屏幕时间，需要把 2/3/4-year 部分改为对所有 `screentime_*_wkdy/wknd_*_p` 活动类别求和。
+
+# 2. 加载 R 包
+
+```{r setup, message=FALSE, warning=FALSE}
+rm(list = ls())
+
+library(tidyverse)
+
+select <- dplyr::select
+filter <- dplyr::filter
+```
+
+# 3. 文件路径
+
+```{r file-path}
+input_file <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap/medianAnalysis/abcd-data-release-5.1/novel-technologies/nt_p_stq_used.csv"
+
+output_dir <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap/medianAnalysis/abcd-data-release-5.1/novel-technologies/processed_parent_screen_time"
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+output_wide_check_file <- file.path(
+  output_dir, "nt_p_stq_used_screen_time_parent_wide_checkOnly.csv"
+)
+
+output_weekly_wide_check_file <- file.path(
+  output_dir, "nt_p_stq_used_screen_time_parent_weekly_wide_checkOnly.csv"
+)
+
+output_wide_clean_file <- file.path(
+  output_dir, "nt_p_stq_used_screen_time_parent_wide_invalidTimepointsSetNA.csv"
+)
+
+output_weekly_wide_clean_file <- file.path(
+  output_dir, "nt_p_stq_used_screen_time_parent_weekly_wide_invalidTimepointsSetNA.csv"
+)
+
+output_invalid_values_file <- file.path(
+  output_dir, "nt_p_stq_used_screen_time_parent_invalid_values.csv"
+)
+
+output_invalid_subject_events_file <- file.path(
+  output_dir, "nt_p_stq_used_screen_time_parent_invalid_subject_events.csv"
+)
+
+output_summary_check_file <- file.path(
+  output_dir, "nt_p_stq_used_screen_time_parent_summary_checkOnly.csv"
+)
+
+output_summary_clean_file <- file.path(
+  output_dir, "nt_p_stq_used_screen_time_parent_summary_invalidTimepointsSetNA.csv"
+)
+
+```
+
+# 4. 读取数据
+
+```{r read-data}
+if (!file.exists(input_file)) {
+  stop("Input file does not exist: ", input_file)
+}
+
+dat_raw <- readr::read_csv(
+  input_file,
+  show_col_types = FALSE,
+  na = c("", "NA", "N/A", ".", "-999", "-9999")
+)
+
+dim(dat_raw)
+names(dat_raw)
+head(dat_raw)
+```
+
+# 5. 检查必要变量
+
+```{r check-variables}
+required_vars <- c(
+  "src_subject_id",
+  "eventname",
+
+  ## baseline / 1-year: 1 = weekday, 2 = weekend
+  "screentime1_p_hours",
+  "screentime1_p_minutes",
+  "screentime2_p_hours",
+  "screentime2_p_minutes",
+
+  ## 2/3/4-year: weekday / weekend, hours / minutes
+  "screentime_1_wkdy_hrs_p",
+  "screentime_1_wkdy_min_p",
+  "screentime_1_wknd_hrs_p",
+  "screentime_1_wknd_min_p"
+)
+
+missing_vars <- setdiff(required_vars, names(dat_raw))
+
+if (length(missing_vars) > 0) {
+  stop(
+    paste0(
+      "数据中缺少以下必要变量：\n",
+      paste(missing_vars, collapse = ", ")
+    )
+  )
+}
+```
+
+# 6. 辅助函数
+
+## 6.1 特殊缺失值处理
+
+ABCD问卷中常见特殊缺失编码包括 777、999、7777、9999 等。这里统一转为 `NA`，避免被误当成小时数或分钟数。
+
+```{r helper-clean-numeric}
+clean_numeric <- function(x) {
+  x <- suppressWarnings(as.numeric(x))
+  x[x %in% c(777, 999, 7777, 9999, -999, -9999)] <- NA_real_
+  x[!is.finite(x)] <- NA_real_
+  x
+}
+```
+
+## 6.2 小时和分钟合并函数
+
+当小时和分钟均缺失时返回 `NA`；若仅一个分量有值，则另一分量按 0 处理。
+
+```{r helper-combine-hour-minute}
+combine_hour_minute <- function(hour, minute) {
+  hour <- clean_numeric(hour)
+  minute <- clean_numeric(minute)
+
+  dplyr::if_else(
+    is.na(hour) & is.na(minute),
+    NA_real_,
+    tidyr::replace_na(hour, 0) + tidyr::replace_na(minute, 0) / 60
+  )
+}
+```
+
+# 7. 标准化时间点名称
+
+```{r event-map}
+event_order <- c("baseline", "1year", "2year", "3year", "4year")
+
+dat <- dat_raw %>%
+  mutate(
+    src_subject_id = stringr::str_trim(as.character(src_subject_id)),
+    event = case_when(
+      eventname == "baseline_year_1_arm_1" ~ "baseline",
+      eventname == "1_year_follow_up_y_arm_1" ~ "1year",
+      eventname == "2_year_follow_up_y_arm_1" ~ "2year",
+      eventname == "3_year_follow_up_y_arm_1" ~ "3year",
+      eventname == "4_year_follow_up_y_arm_1" ~ "4year",
+      TRUE ~ NA_character_
+    ),
+    event = factor(event, levels = event_order)
+  )
+```
+
+检查未识别的时间点：
+
+```{r check-eventname}
+unknown_events <- dat %>%
+  filter(is.na(event)) %>%
+  distinct(eventname)
+
+if (nrow(unknown_events) > 0) {
+  warning(
+    paste0(
+      "发现未纳入分析的 eventname：\n",
+      paste(unknown_events$eventname, collapse = ", ")
+    )
+  )
+}
+
+unknown_events
+```
+
+仅保留目标时间点：
+
+```{r filter-events}
+dat <- dat %>% filter(!is.na(event))
+```
+
+# 8. 将屏幕时间变量转换为数值型
+
+```{r numeric-conversion}
+screen_vars <- c(
+  "screentime1_p_hours",
+  "screentime1_p_minutes",
+  "screentime2_p_hours",
+  "screentime2_p_minutes",
+  "screentime_1_wkdy_hrs_p",
+  "screentime_1_wkdy_min_p",
+  "screentime_1_wknd_hrs_p",
+  "screentime_1_wknd_min_p"
+)
+
+dat <- dat %>%
+  mutate(
+    across(
+      all_of(screen_vars),
+      clean_numeric
+    )
+  )
+```
+
+# 9. 计算各时间点屏幕时间
+
+计算逻辑：
+
+- baseline 和 1-year：  
+  - `screentime1_p_hours + screentime1_p_minutes / 60` = 典型工作日/上学日屏幕时间；  
+  - `screentime2_p_hours + screentime2_p_minutes / 60` = 典型周末日屏幕时间。
+- 2/3/4-year：  
+  - `screentime_1_wkdy_hrs_p + screentime_1_wkdy_min_p / 60` = 典型工作日/上学日屏幕时间；  
+  - `screentime_1_wknd_hrs_p + screentime_1_wknd_min_p / 60` = 典型周末日屏幕时间。
+- 每周总屏幕时间：`weekday * 5 + weekend * 2`。
+- 仅当工作日和周末日数据都存在时才计算每周总时长，避免把缺失值误当作 0。
+
+```{r calculate-screen-time}
+dat_long <- dat %>%
+  mutate(
+    screen_weekday_daily_hr = case_when(
+      event %in% c("baseline", "1year") ~ combine_hour_minute(
+        screentime1_p_hours,
+        screentime1_p_minutes
+      ),
+      event %in% c("2year", "3year", "4year") ~ combine_hour_minute(
+        screentime_1_wkdy_hrs_p,
+        screentime_1_wkdy_min_p
+      ),
+      TRUE ~ NA_real_
+    ),
+
+    screen_weekend_daily_hr = case_when(
+      event %in% c("baseline", "1year") ~ combine_hour_minute(
+        screentime2_p_hours,
+        screentime2_p_minutes
+      ),
+      event %in% c("2year", "3year", "4year") ~ combine_hour_minute(
+        screentime_1_wknd_hrs_p,
+        screentime_1_wknd_min_p
+      ),
+      TRUE ~ NA_real_
+    ),
+
+    screen_time_weekly_hr = if_else(
+      is.na(screen_weekday_daily_hr) | is.na(screen_weekend_daily_hr),
+      NA_real_,
+      screen_weekday_daily_hr * 5 + screen_weekend_daily_hr * 2
+    ),
+
+    screen_time_daily_avg_hr = screen_time_weekly_hr / 7
+  ) %>%
+  arrange(src_subject_id, event)
+```
+
+# 10. 查看计算结果
+
+```{r inspect-results}
+dat_long %>%
+  select(
+    src_subject_id,
+    eventname,
+    event,
+    screen_weekday_daily_hr,
+    screen_weekend_daily_hr,
+    screen_time_weekly_hr,
+    screen_time_daily_avg_hr
+  ) %>%
+  head(20)
+```
+
+# 11. 检查重复的“被试 × 时间点”
+
+```{r check-duplicates}
+duplicate_subject_event <- dat_long %>%
+  count(src_subject_id, event, name = "n") %>%
+  filter(n > 1)
+
+duplicate_subject_event
+```
+
+如存在重复记录，本脚本默认对同一被试、同一时间点的非缺失值取平均，并保留记录数供核查。
+
+```{r resolve-duplicates}
+dat_long_summary <- dat_long %>%
+  group_by(src_subject_id, event) %>%
+  summarise(
+    screen_weekday_daily_hr = if (all(is.na(screen_weekday_daily_hr))) {
+      NA_real_
+    } else {
+      mean(screen_weekday_daily_hr, na.rm = TRUE)
+    },
+    screen_weekend_daily_hr = if (all(is.na(screen_weekend_daily_hr))) {
+      NA_real_
+    } else {
+      mean(screen_weekend_daily_hr, na.rm = TRUE)
+    },
+    screen_time_weekly_hr = if (all(is.na(screen_time_weekly_hr))) {
+      NA_real_
+    } else {
+      mean(screen_time_weekly_hr, na.rm = TRUE)
+    },
+    screen_time_daily_avg_hr = if (all(is.na(screen_time_daily_avg_hr))) {
+      NA_real_
+    } else {
+      mean(screen_time_daily_avg_hr, na.rm = TRUE)
+    },
+    n_records = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(src_subject_id, event)
+```
+
+# 12. 数据质量控制
+
+检查每天大于24小时、每周大于168小时、分钟变量大于59或负值的记录。该步骤只报告，不自动删除。
+
+```{r range-check}
+############################################################
+## 生成 invalid_values 和 invalid_subject_events
+############################################################
+
+invalid_daily_weekly_values <- dat_long_summary %>%
+  filter(
+    (!is.na(screen_weekday_daily_hr) &
+       (screen_weekday_daily_hr < 0 | screen_weekday_daily_hr > 24)) |
+      (!is.na(screen_weekend_daily_hr) &
+         (screen_weekend_daily_hr < 0 | screen_weekend_daily_hr > 24)) |
+      (!is.na(screen_time_weekly_hr) &
+         (screen_time_weekly_hr < 0 | screen_time_weekly_hr > 168))
+  ) %>%
+  mutate(
+    issue_type = "invalid_calculated_daily_or_weekly_time"
+  )
+
+invalid_raw_values <- dat %>%
+  filter(
+    (!is.na(screentime1_p_hours) &
+       (screentime1_p_hours < 0 | screentime1_p_hours > 24)) |
+      (!is.na(screentime2_p_hours) &
+         (screentime2_p_hours < 0 | screentime2_p_hours > 24)) |
+      (!is.na(screentime_1_wkdy_hrs_p) &
+         (screentime_1_wkdy_hrs_p < 0 | screentime_1_wkdy_hrs_p > 24)) |
+      (!is.na(screentime_1_wknd_hrs_p) &
+         (screentime_1_wknd_hrs_p < 0 | screentime_1_wknd_hrs_p > 24)) |
+      
+      (!is.na(screentime1_p_minutes) &
+         (screentime1_p_minutes < 0 | screentime1_p_minutes > 59)) |
+      (!is.na(screentime2_p_minutes) &
+         (screentime2_p_minutes < 0 | screentime2_p_minutes > 59)) |
+      (!is.na(screentime_1_wkdy_min_p) &
+         (screentime_1_wkdy_min_p < 0 | screentime_1_wkdy_min_p > 59)) |
+      (!is.na(screentime_1_wknd_min_p) &
+         (screentime_1_wknd_min_p < 0 | screentime_1_wknd_min_p > 59))
+  ) %>%
+  select(src_subject_id, eventname, event, all_of(screen_vars)) %>%
+  mutate(
+    issue_type = "invalid_raw_hour_or_minute_value"
+  )
+
+invalid_values <- bind_rows(
+  invalid_daily_weekly_values,
+  invalid_raw_values
+) %>%
+  arrange(src_subject_id, event, issue_type)
+
+invalid_subject_events <- invalid_values %>%
+  select(src_subject_id, event) %>%
+  distinct() %>%
+  mutate(
+    src_subject_id = as.character(src_subject_id),
+    event = as.character(event)
+  ) %>%
+  arrange(src_subject_id, event)
+
+cat("Number of invalid records:", nrow(invalid_values), "\n")
+cat("Number of invalid subject × event pairs:", nrow(invalid_subject_events), "\n")
+
+```
+# 13. 生成 checkOnly 宽表
+
+```{r check-only}
+
+dat_wide_check <- dat_long_summary %>%
+  mutate(event = as.character(event)) %>%
+  pivot_wider(
+    id_cols = src_subject_id,
+    names_from = event,
+    values_from = c(
+      screen_weekday_daily_hr,
+      screen_weekend_daily_hr,
+      screen_time_weekly_hr,
+      screen_time_daily_avg_hr,
+      n_records
+    ),
+    names_glue = "{.value}_{event}"
+  ) %>%
+  arrange(src_subject_id)
+
+dat_wide_weekly_check <- dat_long_summary %>%
+  select(src_subject_id, event, screen_time_weekly_hr) %>%
+  mutate(event = as.character(event)) %>%
+  pivot_wider(
+    id_cols = src_subject_id,
+    names_from = event,
+    values_from = screen_time_weekly_hr,
+    names_prefix = "screen_time_weekly_hr_"
+  ) %>%
+  arrange(src_subject_id)
+
+head(dat_wide_check)
+head(dat_wide_weekly_check)
+
+```
+
+
+# 14. 只在 wide 表中将异常 subject × event 对应变量设为 NA
+
+注意：这里不删除整个被试，也不删除整行。
+例如某个被试只有 2year 屏幕时间异常，则只把该被试的：
+
+screen_weekday_daily_hr_2year
+screen_weekend_daily_hr_2year
+screen_time_weekly_hr_2year
+screen_time_daily_avg_hr_2year
+n_records_2year
+
+设为 NA，其 baseline、1year、3year、4year 均保留。
+
+```{r set-invaild-NA}
+set_invalid_timepoints_to_na <- function(
+    wide_df,
+    invalid_subject_events,
+    value_prefixes
+) {
+  cleaned_df <- wide_df
+  
+  if (nrow(invalid_subject_events) == 0) {
+    return(cleaned_df)
+  }
+  
+  invalid_subject_events <- invalid_subject_events %>%
+    mutate(
+      src_subject_id = as.character(src_subject_id),
+      event = as.character(event)
+    )
+  
+  cleaned_df <- cleaned_df %>%
+    mutate(src_subject_id = as.character(src_subject_id))
+  
+  for (i in seq_len(nrow(invalid_subject_events))) {
+    
+    current_id <- invalid_subject_events$src_subject_id[i]
+    current_event <- invalid_subject_events$event[i]
+    
+    target_cols <- paste0(value_prefixes, "_", current_event)
+    target_cols <- intersect(target_cols, names(cleaned_df))
+    
+    if (length(target_cols) > 0) {
+      cleaned_df[
+        cleaned_df$src_subject_id == current_id,
+        target_cols
+      ] <- NA
+    }
+  }
+  
+  cleaned_df
+}
+
+dat_wide_clean <- set_invalid_timepoints_to_na(
+  wide_df = dat_wide_check,
+  invalid_subject_events = invalid_subject_events,
+  value_prefixes = c(
+    "screen_weekday_daily_hr",
+    "screen_weekend_daily_hr",
+    "screen_time_weekly_hr",
+    "screen_time_daily_avg_hr",
+    "n_records"
+  )
+)
+
+dat_wide_weekly_clean <- set_invalid_timepoints_to_na(
+  wide_df = dat_wide_weekly_check,
+  invalid_subject_events = invalid_subject_events,
+  value_prefixes = c(
+    "screen_time_weekly_hr"
+  )
+)
+
+head(dat_wide_clean)
+head(dat_wide_weekly_clean)
+
+```
+
+# 15. 描述统计：checkOnly 与 invalidTimepointsSetNA
+
+```{r descriptive-statistics}
+summarise_weekly_wide <- function(wide_df, version_label) {
+  
+  map_dfr(
+    event_order,
+    function(ev) {
+      
+      current_col <- paste0("screen_time_weekly_hr_", ev)
+      
+      if (!current_col %in% names(wide_df)) {
+        return(
+          tibble(
+            version = version_label,
+            event = ev,
+            n_total = nrow(wide_df),
+            n_nonmissing = NA_integer_,
+            missing_rate = NA_real_,
+            mean_weekly_hr = NA_real_,
+            sd_weekly_hr = NA_real_,
+            median_weekly_hr = NA_real_,
+            q1_weekly_hr = NA_real_,
+            q3_weekly_hr = NA_real_
+          )
+        )
+      }
+      
+      x <- wide_df[[current_col]]
+      
+      tibble(
+        version = version_label,
+        event = ev,
+        n_total = nrow(wide_df),
+        n_nonmissing = sum(!is.na(x)),
+        missing_rate = mean(is.na(x)),
+        mean_weekly_hr = mean(x, na.rm = TRUE),
+        sd_weekly_hr = sd(x, na.rm = TRUE),
+        median_weekly_hr = median(x, na.rm = TRUE),
+        q1_weekly_hr = quantile(x, 0.25, na.rm = TRUE),
+        q3_weekly_hr = quantile(x, 0.75, na.rm = TRUE)
+      )
+    }
+  )
+}
+
+summary_check <- summarise_weekly_wide(
+  wide_df = dat_wide_weekly_check,
+  version_label = "checkOnly"
+)
+
+summary_clean <- summarise_weekly_wide(
+  wide_df = dat_wide_weekly_clean,
+  version_label = "invalidTimepointsSetNA"
+)
+
+summary_check
+summary_clean
+
+```
+
+# 16. 输出结果
+
+```{r export-results}
+readr::write_csv(
+  dat_wide_check,
+  output_wide_check_file,
+  na = ""
+)
+
+readr::write_csv(
+  dat_wide_weekly_check,
+  output_weekly_wide_check_file,
+  na = ""
+)
+
+readr::write_csv(
+  dat_wide_clean,
+  output_wide_clean_file,
+  na = ""
+)
+
+readr::write_csv(
+  dat_wide_weekly_clean,
+  output_weekly_wide_clean_file,
+  na = ""
+)
+
+readr::write_csv(
+  invalid_values,
+  output_invalid_values_file,
+  na = ""
+)
+
+readr::write_csv(
+  invalid_subject_events,
+  output_invalid_subject_events_file,
+  na = ""
+)
+
+readr::write_csv(
+  summary_check,
+  output_summary_check_file,
+  na = ""
+)
+
+readr::write_csv(
+  summary_clean,
+  output_summary_clean_file,
+  na = ""
+)
+
+cat("\nFiles saved to:\n")
+cat(output_dir, "\n")
+
+```
+
+# 17. 保存分析环境信息
+
+```{r session-info}
+sessionInfo()
+```

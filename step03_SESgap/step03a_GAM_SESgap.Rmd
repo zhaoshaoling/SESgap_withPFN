@@ -1,0 +1,802 @@
+---
+title: "GAM/LMM analyses between SESgap with pfactor 0/1/2/3/4y - site random effect and baseline sensitivity"
+author: "shirley"
+date: "2026-07-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+############################################################
+## SES gap associations with baseline and follow-up p-factor scores.
+## Methods:
+##   1. Linear mixed model: lmer, with site_id as random intercept
+##      lmerTest::lmer() fits a site-specific random intercept.
+##   2. Generalized additive model: gam, with site_id as random effect smooth
+##
+## Main predictor:
+##   SESgap = predicted SES - observed SES
+##
+## Outcomes:
+##   general / EXT / ADHD / INT
+##   0y / 1y / 2y / 3y / 4y
+##
+## Covariates:
+##   LMM: age_z, sex, motion_z, site_id random intercept, baseline SES
+##   GAM: s(age,k=3), sex, motion_z, s(site_id, bs='re'), baseline SES
+##
+## Baseline p factor sensitivity:
+##   Run both follow-up adjustment settings:
+##   1. withoutBaselinePfactor: model years 1–4 without baseline p-factor adjustment.
+##   2. withBaselinePfactor: adjust years 1–4 for baseline p factor in the same domain.
+##
+## FDR:
+##   Apply FDR correction across years 0–4 within each p-factor domain.
+##   Export significant GAM results after FDR correction.
+############################################################
+
+required_pkgs <- c(
+  "dplyr",
+  "tidyr",
+  "purrr",
+  "broom",
+  "mgcv",
+  "lmerTest"
+)
+
+missing_pkgs <- required_pkgs[!sapply(required_pkgs, requireNamespace, quietly = TRUE)]
+if (length(missing_pkgs) > 0) {
+  stop(
+    "Install the following required R packages before rendering:\n",
+    paste(missing_pkgs, collapse = ", "),
+    "\nFor example: install.packages(c('", paste(missing_pkgs, collapse = "', '"), "'))"
+  )
+}
+
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(broom)
+library(mgcv)
+library(lmerTest)
+
+############################################################
+## 1. Project path
+############################################################
+base_path <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap/ECNP2026/step03_SESgap"
+
+############################################################
+## 2. Select the SES measure, risk group, and tail percentage
+############################################################
+
+SES_name <- "INR"      # "INR" / "Edu" / "ADI"
+group_name <- "high"   # "high" / "low"
+top_n <- 20             # 20 / 25 / 30
+
+top_folder <- paste0("top", top_n)
+group_tag  <- paste0(group_name, top_n)
+
+############################################################
+## 3. Map the SES measure to the baseline SES column
+############################################################
+
+baseline_ses_map <- c(
+  INR = "adjIncome",
+  Edu = "meanParentEdu",
+  ADI = "reshist_addr1_adi_perc"
+)
+
+if (!SES_name %in% names(baseline_ses_map)) {
+  stop(
+    "SES_name must be INR, Edu, or ADI. Received: ",
+    SES_name
+  )
+}
+
+### Adjust the SES gap models for observed baseline SES.
+baseline_ses_var <- baseline_ses_map[[SES_name]]
+
+cat("SES_name:", SES_name, "\n")
+cat("Group:", group_name, "\n")
+cat("Top:", top_n, "\n")
+cat("Baseline SES variable:", baseline_ses_var, "\n")
+
+############################################################
+## 4. Build the input and output paths
+############################################################
+
+data_file <- paste0("topoLabel_", SES_name, "_", group_tag,
+  "_General_withSESgap_merged_pfactor4y.csv")
+
+data_path <- file.path(base_path, "topoLabel_used",
+  top_folder, data_file)
+
+save_dir <- file.path(base_path, "results_new_withSiteRandom", top_folder,
+  paste0("SESgap_", SES_name, "_", group_tag, "_results"))
+
+if (!dir.exists(save_dir)) {
+  dir.create(save_dir, recursive = TRUE)
+}
+
+cat("Data path:", data_path, "\n")
+cat("Save dir:", save_dir, "\n")
+
+if (!file.exists(data_path)) {
+  stop("Input file not found: ", data_path)
+}
+
+############################################################
+## Run both baseline p-factor adjustment settings.
+############################################################
+
+CONTROL_BASELINE_PFACTOR_OPTIONS <- c(FALSE, TRUE)
+
+############################################################
+## Predictor and outcome definitions
+############################################################
+
+predictor_var <- "SESgap"
+
+domains <- c("general", "EXT", "ADHD", "INT")
+timepoints <- c("0y", "1y", "2y", "3y", "4y")
+
+############################################################
+## Standardize numeric values after marking non-finite values as missing.
+############################################################
+
+safe_z <- function(x) {
+  x <- as.numeric(x)
+  x[!is.finite(x)] <- NA
+  return(as.numeric(scale(x)))
+}
+
+```
+
+```{r}
+############################################################
+## Read the input table
+############################################################
+
+df <- read.csv(data_path)
+
+cat("Data loaded:\n")
+cat("Rows:", nrow(df), "\n")
+cat("Cols:", ncol(df), "\n")
+
+############################################################
+## Validate required columns
+############################################################
+
+required_vars <- c(
+  "subject_id",
+  predictor_var,
+  "age",
+  "sex",
+  "motion",
+  "site_id",
+  baseline_ses_var
+)
+
+missing_required <- setdiff(required_vars, colnames(df))
+
+if (length(missing_required) > 0) {
+  stop(
+    paste0(
+      "Missing required columns:\n",
+      paste(missing_required, collapse = ", ")
+    )
+  )
+}
+
+############################################################
+## Summarize missing and infinite values
+############################################################
+
+missing_summary <- data.frame(
+  variable = required_vars,
+  n_missing_or_nan = sapply(required_vars, function(v) {
+    sum(is.na(df[[v]]))
+  }),
+  n_inf = sapply(required_vars, function(v) {
+    if (is.numeric(df[[v]])) {
+      sum(is.infinite(df[[v]]))
+    } else {
+      NA
+    }
+  })
+)
+
+cat("\nMissing / Inf summary for required variables:\n")
+print(missing_summary)
+
+```
+
+```{r}
+############################################################
+## Preprocess model variables
+############################################################
+
+df <- df %>%
+  mutate(
+    sex = as.factor(sex),
+    site_id = as.factor(site_id),
+
+    SESgap_z = safe_z(.data[[predictor_var]]),
+    age_z = safe_z(age),
+    motion_z = safe_z(motion)
+  )
+
+############################################################
+## Standardize numeric baseline SES.
+## Use a factor for categorical baseline SES.
+############################################################
+
+if (is.numeric(df[[baseline_ses_var]])) {
+
+  baseline_ses_term <- paste0(baseline_ses_var, "_z")
+
+  df[[baseline_ses_term]] <- safe_z(df[[baseline_ses_var]])
+
+} else {
+
+  df[[baseline_ses_var]] <- as.factor(df[[baseline_ses_var]])
+  baseline_ses_term <- baseline_ses_var
+}
+
+cat("Baseline SES term used in models:", baseline_ses_term, "\n")
+cat("Number of site levels:", nlevels(df$site_id), "\n")
+
+```
+
+```{r}
+############################################################
+## Resolve wave-specific outcome names
+############################################################
+
+get_outcome_name <- function(domain, tp, df_colnames) {
+
+  ## Standard wave-specific names:
+  ## general_0y, EXT_0y, ADHD_0y, INT_0y ...
+  candidate <- paste0(domain, "_", tp)
+
+  if (candidate %in% df_colnames) {
+    return(candidate)
+  }
+
+  ## Legacy baseline names:
+  ## General, Ext, ADHD, Int
+  if (tp == "0y") {
+    if (domain == "general" && "General" %in% df_colnames) {
+      return("General")
+    }
+    if (domain == "EXT" && "Ext" %in% df_colnames) {
+      return("Ext")
+    }
+    if (domain == "ADHD" && "ADHD" %in% df_colnames) {
+      return("ADHD")
+    }
+    if (domain == "INT" && "Int" %in% df_colnames) {
+      return("Int")
+    }
+  }
+  return(NA)
+}
+
+############################################################
+## Prepare complete model data
+## Exclude missing and non-finite values in model variables.
+############################################################
+
+clean_model_data <- function(dat, model_vars) {
+
+  dat2 <- dat %>%
+    drop_na(all_of(model_vars))
+
+  numeric_vars <- model_vars[
+    model_vars %in% colnames(dat2) &
+      sapply(dat2[model_vars], is.numeric)
+  ]
+
+  if (length(numeric_vars) > 0) {
+    dat2 <- dat2 %>%
+      filter(
+        if_all(
+          all_of(numeric_vars),
+          ~ is.finite(.x)
+        )
+      )
+  }
+  return(droplevels(dat2))
+}
+
+############################################################
+## Label the baseline adjustment setting
+############################################################
+
+get_baseline_tag <- function(control_baseline_pfactor) {
+  ifelse(
+    control_baseline_pfactor,
+    "withBaselinePfactor",
+    "withoutBaselinePfactor"
+  )
+}
+
+```
+
+```{r}
+############################################################
+## Fit one linear mixed model
+## Fit a site random intercept with (1 | site_id).
+############################################################
+
+run_one_lm <- function(domain, tp, df, control_baseline_pfactor = TRUE) {
+
+  outcome_var <- get_outcome_name(domain, tp, colnames(df))
+  baseline_var <- get_outcome_name(domain, "0y", colnames(df))
+  analysis_set <- get_baseline_tag(control_baseline_pfactor)
+
+  if (is.na(outcome_var) || !outcome_var %in% colnames(df)) {
+    message("Skip missing outcome: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  tmp_df <- df
+
+  tmp_df$outcome_raw <- tmp_df[[outcome_var]]
+  tmp_df$outcome_z <- safe_z(tmp_df$outcome_raw)
+
+  fixed_terms <- c(
+    "SESgap_z",
+    "age_z",
+    "sex",
+    "motion_z",
+    baseline_ses_term
+  )
+
+  baseline_control_used <- FALSE
+  baseline_pfactor_term <- NA
+
+  ## Apply baseline p-factor adjustment only at follow-up waves.
+  if (tp != "0y" && control_baseline_pfactor) {
+
+    if (is.na(baseline_var) || !baseline_var %in% colnames(df)) {
+      message("Skip because baseline p factor missing: ", domain)
+      return(NULL)
+    }
+
+    tmp_df$baseline_pfactor_z <- safe_z(tmp_df[[baseline_var]])
+
+    fixed_terms <- c(
+      "SESgap_z",
+      "baseline_pfactor_z",
+      "age_z",
+      "sex",
+      "motion_z",
+      baseline_ses_term
+    )
+
+    baseline_control_used <- TRUE
+    baseline_pfactor_term <- baseline_var
+  }
+
+  formula_lm <- as.formula(
+    paste(
+      "outcome_z ~",
+      paste(fixed_terms, collapse = " + "),
+      "+ (1 | site_id)"
+    )
+  )
+
+  model_vars <- all.vars(formula_lm)
+
+  tmp_df2 <- clean_model_data(
+    dat = tmp_df,
+    model_vars = model_vars
+  )
+
+  if (nrow(tmp_df2) < 20) {
+    message("Skip due to small N: ", domain, "_", tp, ", N = ", nrow(tmp_df2))
+    return(NULL)
+  }
+
+  categorical_terms <- tmp_df2[c("sex", baseline_ses_term)]
+  one_level <- vapply(categorical_terms, function(x) is.factor(x) && nlevels(x) < 2L,
+                     logical(1))
+  if (any(one_level)) {
+    message("Skip ", domain, "_", tp, ": fewer than two levels for ",
+            paste(names(categorical_terms)[one_level], collapse = ", "))
+    return(NULL)
+  }
+
+  if (nlevels(droplevels(tmp_df2$site_id)) < 2) {
+    message("Skip because site_id has <2 levels after cleaning: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  fit <- lmerTest::lmer(
+    formula_lm,
+    data = tmp_df2,
+    REML = TRUE
+  )
+
+  coef_table <- summary(fit)$coefficients
+
+  if (!"SESgap_z" %in% rownames(coef_table)) {
+    message("SESgap_z not found in LMM coefficient table: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  ci_wald <- tryCatch(
+    confint(fit, parm = "SESgap_z", method = "Wald"),
+    error = function(e) NA
+  )
+
+  conf_low <- NA
+  conf_high <- NA
+  if (!all(is.na(ci_wald))) {
+    conf_low <- ci_wald[1, 1]
+    conf_high <- ci_wald[1, 2]
+  }
+
+  res <- data.frame(
+    Model = "lmm_siteRE",
+    Analysis_Set = analysis_set,
+    Domain = domain,
+    Timepoint = tp,
+    Outcome = outcome_var,
+    N = nrow(tmp_df2),
+    N_site = nlevels(droplevels(tmp_df2$site_id)),
+    Control_Baseline_Pfactor = baseline_control_used,
+    Baseline_Pfactor_Var = baseline_pfactor_term,
+    Baseline_SES_Control = baseline_ses_var,
+    Baseline_SES_Term = baseline_ses_term,
+    term = "SESgap_z",
+    estimate = coef_table["SESgap_z", "Estimate"],
+    std.error = coef_table["SESgap_z", "Std. Error"],
+    statistic = coef_table["SESgap_z", "t value"],
+    p.value = coef_table["SESgap_z", "Pr(>|t|)"],
+    conf.low = conf_low,
+    conf.high = conf_high,
+    Formula = paste(deparse(formula_lm), collapse = ""),
+    stringsAsFactors = FALSE
+  )
+
+  return(res)
+}
+
+```
+
+```{r}
+############################################################
+## Fit one generalized additive model
+## Model site as a random-effect smooth.
+############################################################
+
+run_one_gam <- function(domain, tp, df, control_baseline_pfactor = TRUE) {
+
+  outcome_var <- get_outcome_name(domain, tp, colnames(df))
+  baseline_var <- get_outcome_name(domain, "0y", colnames(df))
+  analysis_set <- get_baseline_tag(control_baseline_pfactor)
+
+  if (is.na(outcome_var) || !outcome_var %in% colnames(df)) {
+    message("Skip missing outcome: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  tmp_df <- df
+
+  tmp_df$outcome_raw <- tmp_df[[outcome_var]]
+  tmp_df$outcome_z <- safe_z(tmp_df$outcome_raw)
+
+  model_terms <- c(
+    "SESgap_z",
+    "s(age, k = 3)",
+    "sex",
+    "motion_z",
+    "s(site_id, bs = 're')",
+    baseline_ses_term
+  )
+
+  baseline_control_used <- FALSE
+  baseline_pfactor_term <- NA
+
+  ## Apply baseline p-factor adjustment only at follow-up waves.
+  if (tp != "0y" && control_baseline_pfactor) {
+
+    if (is.na(baseline_var) || !baseline_var %in% colnames(df)) {
+      message("Skip because baseline p factor missing: ", domain)
+      return(NULL)
+    }
+
+    tmp_df$baseline_pfactor_z <- safe_z(tmp_df[[baseline_var]])
+
+    model_terms <- c(
+      "SESgap_z",
+      "baseline_pfactor_z",
+      "s(age, k = 3)",
+      "sex",
+      "motion_z",
+      "s(site_id, bs = 're')",
+      baseline_ses_term
+    )
+
+    baseline_control_used <- TRUE
+    baseline_pfactor_term <- baseline_var
+  }
+
+  formula_gam <- as.formula(
+    paste("outcome_z ~", paste(model_terms, collapse = " + "))
+  )
+
+  model_vars <- all.vars(formula_gam)
+
+  tmp_df2 <- clean_model_data(
+    dat = tmp_df,
+    model_vars = model_vars
+  )
+
+  if (nrow(tmp_df2) < 20) {
+    message("Skip due to small N: ", domain, "_", tp, ", N = ", nrow(tmp_df2))
+    return(NULL)
+  }
+
+  categorical_terms <- tmp_df2[c("sex", baseline_ses_term)]
+  one_level <- vapply(categorical_terms, function(x) is.factor(x) && nlevels(x) < 2L,
+                     logical(1))
+  if (any(one_level)) {
+    message("Skip ", domain, "_", tp, ": fewer than two levels for ",
+            paste(names(categorical_terms)[one_level], collapse = ", "))
+    return(NULL)
+  }
+
+  if (nlevels(droplevels(tmp_df2$site_id)) < 2) {
+    message("Skip because site_id has <2 levels after cleaning: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  fit <- mgcv::gam(
+    formula_gam,
+    data = tmp_df2,
+    method = "REML"
+  )
+
+  param_table <- summary(fit)$p.table
+
+  if (!"SESgap_z" %in% rownames(param_table)) {
+    message("SESgap_z not found in GAM parametric table: ", domain, "_", tp)
+    return(NULL)
+  }
+
+  res <- data.frame(
+    Model = "gam_siteRE",
+    Analysis_Set = analysis_set,
+    Domain = domain,
+    Timepoint = tp,
+    Outcome = outcome_var,
+    N = nrow(tmp_df2),
+    N_site = nlevels(droplevels(tmp_df2$site_id)),
+    Control_Baseline_Pfactor = baseline_control_used,
+    Baseline_Pfactor_Var = baseline_pfactor_term,
+    Baseline_SES_Control = baseline_ses_var,
+    Baseline_SES_Term = baseline_ses_term,
+    term = "SESgap_z",
+    estimate = param_table["SESgap_z", "Estimate"],
+    std.error = param_table["SESgap_z", "Std. Error"],
+    statistic = param_table["SESgap_z", "t value"],
+    p.value = param_table["SESgap_z", "Pr(>|t|)"],
+    conf.low = NA,
+    conf.high = NA,
+    Formula = paste(deparse(formula_gam), collapse = ""),
+    stringsAsFactors = FALSE
+  )
+
+  return(res)
+}
+
+```
+
+```{r}
+############################################################
+## Run and export each baseline adjustment setting
+############################################################
+
+model_grid <- expand.grid(
+  Domain = domains,
+  Timepoint = timepoints,
+  stringsAsFactors = FALSE
+)
+
+run_one_analysis_set <- function(control_baseline_pfactor) {
+
+  baseline_tag <- get_baseline_tag(control_baseline_pfactor)
+
+  cat("\n==============================\n")
+  cat("Running analysis set:", baseline_tag, "\n")
+  cat("==============================\n")
+
+  ############################################################
+  ## 8.1 Fit linear mixed models
+  ############################################################
+
+  lm_results <- model_grid %>%
+    pmap_dfr(function(Domain, Timepoint) {
+      run_one_lm(
+        domain = Domain,
+        tp = Timepoint,
+        df = df,
+        control_baseline_pfactor = control_baseline_pfactor
+      )
+    })
+
+  ############################################################
+  ## 8.2 Fit generalized additive models
+  ############################################################
+
+  gam_results <- model_grid %>%
+    pmap_dfr(function(Domain, Timepoint) {
+      run_one_gam(
+        domain = Domain,
+        tp = Timepoint,
+        df = df,
+        control_baseline_pfactor = control_baseline_pfactor
+      )
+    })
+
+  ############################################################
+  ## 8.3 Apply FDR correction
+  ## Correct across waves within each domain.
+  ############################################################
+
+  if (nrow(lm_results) > 0) {
+    lm_results <- lm_results %>%
+      group_by(Analysis_Set, Domain) %>%
+      mutate(
+        p_fdr_by_domain_timepoints = p.adjust(p.value, method = "fdr")
+      ) %>%
+      ungroup() %>%
+      mutate(
+        p_fdr_all = p.adjust(p.value, method = "fdr")
+      )
+  }
+
+  if (nrow(gam_results) > 0) {
+    gam_results <- gam_results %>%
+      group_by(Analysis_Set, Domain) %>%
+      mutate(
+        p_fdr_by_domain_timepoints = p.adjust(p.value, method = "fdr")
+      ) %>%
+      ungroup() %>%
+      mutate(
+        p_fdr_all = p.adjust(p.value, method = "fdr")
+      )
+  }
+
+  ############################################################
+  ## 8.4 Combine LMM and GAM results
+  ############################################################
+
+  if (nrow(lm_results) == 0L || nrow(gam_results) == 0L) {
+    stop("No estimable LMM or GAM results for ", baseline_tag, ".")
+  }
+
+  all_results <- bind_rows(lm_results, gam_results)
+
+  ############################################################
+  ## 8.5 Export the full results
+  ############################################################
+
+  write.csv(
+    lm_results,
+    file.path(save_dir, paste0("SESgap_pfactor_lm_siteRandom_", baseline_tag, ".csv")),
+    row.names = FALSE
+  )
+
+  write.csv(
+    gam_results,
+    file.path(save_dir, paste0("SESgap_pfactor_gam_siteRandom_", baseline_tag, ".csv")),
+    row.names = FALSE
+  )
+
+  write.csv(
+    all_results,
+    file.path(save_dir, paste0("SESgap_pfactor_lm_gam_siteRandom_", baseline_tag, ".csv")),
+    row.names = FALSE
+  )
+
+  ############################################################
+  ## 8.6 Export GAM results significant after FDR correction
+  ############################################################
+
+  gam_sig_fdr <- gam_results %>%
+    filter(!is.na(p_fdr_by_domain_timepoints)) %>%
+    filter(p_fdr_by_domain_timepoints < 0.05) %>%
+    arrange(Domain, Timepoint)
+
+  write.csv(
+    gam_sig_fdr,
+    file.path(save_dir, paste0("SESgap_pfactor_gam_siteRandom_sig_FDR_byDomainTimepoints_", baseline_tag, ".csv")),
+    row.names = FALSE
+  )
+
+  ############################################################
+  ## 8.7 Print significant results
+  ############################################################
+
+  cat("\n==============================\n")
+  cat("LMM/site random results: FDR by domain/timepoints < 0.05\n")
+  cat("Analysis set:", baseline_tag, "\n")
+  cat("==============================\n")
+
+  print(
+    lm_results %>%
+      filter(p_fdr_by_domain_timepoints < 0.05) %>%
+      arrange(Domain, Timepoint)
+  )
+
+  cat("\n==============================\n")
+  cat("GAM/site random results: FDR by domain/timepoints < 0.05\n")
+  cat("Analysis set:", baseline_tag, "\n")
+  cat("Saved CSV:", file.path(save_dir, paste0("SESgap_pfactor_gam_siteRandom_sig_FDR_byDomainTimepoints_", baseline_tag, ".csv")), "\n")
+  cat("==============================\n")
+
+  print(gam_sig_fdr)
+
+  return(list(
+    baseline_tag = baseline_tag,
+    lm_results = lm_results,
+    gam_results = gam_results,
+    all_results = all_results,
+    gam_sig_fdr = gam_sig_fdr
+  ))
+}
+
+```
+
+```{r}
+############################################################
+## 9. Run both baseline p-factor adjustment settings
+############################################################
+
+analysis_outputs <- map(
+  CONTROL_BASELINE_PFACTOR_OPTIONS,
+  run_one_analysis_set
+)
+
+############################################################
+## 10. Export results across both settings
+############################################################
+
+lm_results_all <- bind_rows(map(analysis_outputs, "lm_results"))
+gam_results_all <- bind_rows(map(analysis_outputs, "gam_results"))
+all_results_all <- bind_rows(map(analysis_outputs, "all_results"))
+gam_sig_fdr_all <- bind_rows(map(analysis_outputs, "gam_sig_fdr"))
+
+write.csv(
+  lm_results_all,
+  file.path(save_dir, "SESgap_pfactor_lm_siteRandom_allBaselineSettings.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  gam_results_all,
+  file.path(save_dir, "SESgap_pfactor_gam_siteRandom_allBaselineSettings.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  all_results_all,
+  file.path(save_dir, "SESgap_pfactor_lm_gam_siteRandom_allBaselineSettings.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  gam_sig_fdr_all,
+  file.path(save_dir, "SESgap_pfactor_gam_siteRandom_sig_FDR_byDomainTimepoints_allBaselineSettings.csv"),
+  row.names = FALSE
+)
+
+cat("\nDone. Results saved to:\n")
+cat(save_dir, "\n")
+cat("\nCombined significant GAM FDR CSV:\n")
+cat(file.path(save_dir, "SESgap_pfactor_gam_siteRandom_sig_FDR_byDomainTimepoints_allBaselineSettings.csv"), "\n")
+
+```

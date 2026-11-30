@@ -1,0 +1,322 @@
+---
+title: "ABCD Screen Time 数据整理"
+author: "shaoling"
+---
+
+# 1. 研究目的
+
+本脚本用于处理 `nt_y_st_used.csv`，实现：
+1. 计算每名被试在 baseline、1-year、2-year、3-year 和 4-year follow-up 的每周总屏幕时间；
+2. 将长表转换为宽表；
+3. 输出清洗后的长表和宽表 CSV 文件。
+所有时间统一为小时。
+
+# 2. 加载 R 包
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+```
+
+# 3. 文件路径
+```{r file-path}
+input_file <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap/medianAnalysis/novel-technologies/nt_y_st_used.csv"
+output_long_file <- "nt_y_st_used_screen_time_long.csv"
+output_wide_file <- "nt_y_st_used_screen_time_wide.csv"
+output_weekly_wide_file <- "nt_y_st_used_screen_time_weekly_wide.csv"
+```
+
+# 4. 读取数据
+```{r read-data}
+dat_raw <- readr::read_csv(
+  input_file,
+  show_col_types = FALSE,
+  na = c("", "NA", "N/A", ".", "-999", "-9999")
+)
+
+dim(dat_raw)
+names(dat_raw)
+head(dat_raw)
+```
+
+# 5. 检查必要变量
+```{r check-variables}
+required_vars <- c(
+  "src_subject_id",
+  "eventname",
+  "stq_y_ss_weekday",
+  "stq_y_ss_weekend",
+  "screentime_wkdy_typical_hr",
+  "screentime_wkdy_typical_min",
+  "screentime_wknd_typical_hr",
+  "screentime_wknd_t_min"
+)
+
+missing_vars <- setdiff(required_vars, names(dat_raw))
+
+if (length(missing_vars) > 0) {
+  stop(
+    paste0(
+      "数据中缺少以下必要变量：\n",
+      paste(missing_vars, collapse = ", ")
+    )
+  )
+}
+```
+
+# 6. 定义小时和分钟合并函数
+当小时和分钟均缺失时返回 `NA`；若仅一个分量有值，则另一分量按 0 处理。
+```{r helper-functions}
+combine_hour_minute <- function(hour, minute) {
+  if_else(
+    is.na(hour) & is.na(minute),
+    NA_real_,
+    replace_na(as.numeric(hour), 0) +
+      replace_na(as.numeric(minute), 0) / 60
+  )
+}
+```
+
+# 7. 标准化时间点名称
+```{r event-map}
+event_order <- c("baseline", "1year", "2year", "3year", "4year")
+
+dat <- dat_raw %>%
+  mutate(
+    event = case_when(
+      eventname == "baseline_year_1_arm_1" ~ "baseline",
+      eventname == "1_year_follow_up_y_arm_1" ~ "1year",
+      eventname == "2_year_follow_up_y_arm_1" ~ "2year",
+      eventname == "3_year_follow_up_y_arm_1" ~ "3year",
+      eventname == "4_year_follow_up_y_arm_1" ~ "4year",
+      TRUE ~ NA_character_
+    ),
+    event = factor(event, levels = event_order)
+  )
+```
+
+检查未识别的时间点：
+```{r check-eventname}
+unknown_events <- dat %>%
+  filter(is.na(event)) %>%
+  distinct(eventname)
+
+if (nrow(unknown_events) > 0) {
+  warning(
+    paste0(
+      "发现未纳入分析的 eventname：\n",
+      paste(unknown_events$eventname, collapse = ", ")
+    )
+  )
+}
+
+unknown_events
+```
+
+仅保留目标时间点：
+```{r filter-events}
+dat <- dat %>% filter(!is.na(event))
+```
+
+# 8. 将屏幕时间变量转换为数值型
+```{r numeric-conversion}
+screen_vars <- c(
+  "stq_y_ss_weekday",
+  "stq_y_ss_weekend",
+  "screentime_wkdy_typical_hr",
+  "screentime_wkdy_typical_min",
+  "screentime_wknd_typical_hr",
+  "screentime_wknd_t_min"
+)
+
+dat <- dat %>%
+  mutate(
+    across(
+      all_of(screen_vars),
+      ~ suppressWarnings(as.numeric(.x))
+    )
+  )
+```
+
+# 9. 计算各时间点屏幕时间
+- baseline 和 1-year 使用 `stq_y_ss_weekday` 与 `stq_y_ss_weekend`；
+- 2/3/4-year 先将小时和分钟换算为小数小时；
+- 仅当工作日和周末数据都存在时才计算每周总时长，避免将缺失值误当作 0。
+```{r calculate-screen-time}
+dat_long <- dat %>%
+  mutate(
+    screen_weekday_daily_hr = case_when(
+      event %in% c("baseline", "1year") ~ stq_y_ss_weekday,
+      event %in% c("2year", "3year", "4year") ~
+        combine_hour_minute(
+          screentime_wkdy_typical_hr,
+          screentime_wkdy_typical_min
+        ),
+      TRUE ~ NA_real_
+    ),
+
+    screen_weekend_daily_hr = case_when(
+      event %in% c("baseline", "1year") ~ stq_y_ss_weekend,
+      event %in% c("2year", "3year", "4year") ~
+        combine_hour_minute(
+          screentime_wknd_typical_hr,
+          screentime_wknd_t_min
+        ),
+      TRUE ~ NA_real_
+    ),
+
+    screen_time_weekly_hr = if_else(
+      is.na(screen_weekday_daily_hr) |
+        is.na(screen_weekend_daily_hr),
+      NA_real_,
+      screen_weekday_daily_hr * 5 +
+        screen_weekend_daily_hr * 2
+    ),
+
+    screen_time_daily_avg_hr = screen_time_weekly_hr / 7
+  ) %>%
+  arrange(src_subject_id, event)
+```
+
+# 10. 查看计算结果
+```{r inspect-results}
+dat_long %>%
+  select(
+    src_subject_id,
+    eventname,
+    event,
+    screen_weekday_daily_hr,
+    screen_weekend_daily_hr,
+    screen_time_weekly_hr,
+    screen_time_daily_avg_hr
+  ) %>%
+  head(20)
+```
+
+# 11. 检查重复的“被试 × 时间点”
+```{r check-duplicates}
+duplicate_subject_event <- dat_long %>%
+  count(src_subject_id, event, name = "n") %>%
+  filter(n > 1)
+
+duplicate_subject_event
+```
+
+如存在重复记录，本脚本默认对同一被试、同一时间点的非缺失值取平均，并保留记录数供核查。
+```{r resolve-duplicates}
+dat_long_summary <- dat_long %>%
+  group_by(src_subject_id, event) %>%
+  summarise(
+    screen_weekday_daily_hr = if (all(is.na(screen_weekday_daily_hr))) {
+      NA_real_
+    } else {
+      mean(screen_weekday_daily_hr, na.rm = TRUE)
+    },
+    screen_weekend_daily_hr = if (all(is.na(screen_weekend_daily_hr))) {
+      NA_real_
+    } else {
+      mean(screen_weekend_daily_hr, na.rm = TRUE)
+    },
+    screen_time_weekly_hr = if (all(is.na(screen_time_weekly_hr))) {
+      NA_real_
+    } else {
+      mean(screen_time_weekly_hr, na.rm = TRUE)
+    },
+    screen_time_daily_avg_hr = if (all(is.na(screen_time_daily_avg_hr))) {
+      NA_real_
+    } else {
+      mean(screen_time_daily_avg_hr, na.rm = TRUE)
+    },
+    n_records = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(src_subject_id, event)
+```
+
+# 12. 数据质量控制
+检查每天大于 24 小时、每周大于 168 小时或负值的记录。该步骤只报告，不自动删除。
+```{r range-check}
+invalid_values <- dat_long_summary %>%
+  filter(
+    (!is.na(screen_weekday_daily_hr) &
+       (screen_weekday_daily_hr < 0 | screen_weekday_daily_hr > 24)) |
+    (!is.na(screen_weekend_daily_hr) &
+       (screen_weekend_daily_hr < 0 | screen_weekend_daily_hr > 24)) |
+    (!is.na(screen_time_weekly_hr) &
+       (screen_time_weekly_hr < 0 | screen_time_weekly_hr > 168))
+  )
+
+invalid_values
+```
+
+不同时间点的描述统计：
+```{r descriptive-statistics}
+screen_time_summary <- dat_long_summary %>%
+  group_by(event) %>%
+  summarise(
+    n_total = n(),
+    n_nonmissing = sum(!is.na(screen_time_weekly_hr)),
+    missing_rate = mean(is.na(screen_time_weekly_hr)),
+    mean_weekly_hr = mean(screen_time_weekly_hr, na.rm = TRUE),
+    sd_weekly_hr = sd(screen_time_weekly_hr, na.rm = TRUE),
+    median_weekly_hr = median(screen_time_weekly_hr, na.rm = TRUE),
+    q1_weekly_hr = quantile(screen_time_weekly_hr, 0.25, na.rm = TRUE),
+    q3_weekly_hr = quantile(screen_time_weekly_hr, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+screen_time_summary
+```
+
+# 13. 长表转换为完整宽表
+```{r long-to-wide}
+dat_wide <- dat_long_summary %>%
+  mutate(event = as.character(event)) %>%
+  pivot_wider(
+    id_cols = src_subject_id,
+    names_from = event,
+    values_from = c(
+      screen_weekday_daily_hr,
+      screen_weekend_daily_hr,
+      screen_time_weekly_hr,
+      screen_time_daily_avg_hr,
+      n_records
+    ),
+    names_glue = "{.value}_{event}"
+  ) %>%
+  arrange(src_subject_id)
+
+head(dat_wide)
+```
+
+# 14. 生成仅包含每周总时长的简化宽表
+```{r simplified-wide}
+dat_wide_weekly <- dat_long_summary %>%
+  select(src_subject_id, event, screen_time_weekly_hr) %>%
+  mutate(event = as.character(event)) %>%
+  pivot_wider(
+    id_cols = src_subject_id,
+    names_from = event,
+    values_from = screen_time_weekly_hr,
+    names_prefix = "screen_time_weekly_hr_"
+  ) %>%
+  arrange(src_subject_id)
+
+head(dat_wide_weekly)
+```
+
+# 15. 输出结果
+```{r export-results}
+readr::write_csv(dat_long_summary, output_long_file, na = "")
+readr::write_csv(dat_wide, output_wide_file, na = "")
+readr::write_csv(dat_wide_weekly, output_weekly_wide_file, na = "")
+```
+
+脚本将生成：
+
+1. `nt_y_st_used_screen_time_long.csv`：每名被试每个时间点一行；
+2. `nt_y_st_used_screen_time_wide.csv`：每名被试一行，保留完整指标；
+3. `nt_y_st_used_screen_time_weekly_wide.csv`：每名被试一行，仅保留各时间点每周总屏幕时间。
+
+# 16. 保存分析环境信息
+```{r session-info}
+sessionInfo()
+```

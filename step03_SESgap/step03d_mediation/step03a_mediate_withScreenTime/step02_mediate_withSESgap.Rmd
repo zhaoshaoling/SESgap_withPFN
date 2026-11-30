@@ -1,0 +1,1164 @@
+---
+title: "SESgap → Youth/Parent Screen Time → p factor Mediation"
+author: "shirley"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+rm(list = ls())
+
+library(dplyr)
+library(tidyr)
+library(readr)
+library(stringr)
+library(purrr)
+library(mediation)
+library(lme4)
+library(lmerTest)
+
+select <- dplyr::select
+filter <- dplyr::filter
+
+set.seed(20260711)
+```
+
+# 1. Analysis logic
+
+This script tests whether **youth-reported** and **parent-reported** screen time mediate the association between baseline SESgap and p factor outcomes.
+
+Exposure:
+
+- `SESgap`
+
+Screen-time mediators:
+
+- `screen_time_weekly_hr_youth_0y`
+- `screen_time_weekly_hr_youth_1y`
+- `screen_time_weekly_hr_youth_2y`
+- `screen_time_weekly_hr_youth_3y`
+- `screen_time_weekly_hr_youth_4y`
+- `screen_time_weekly_hr_parent_0y`
+- `screen_time_weekly_hr_parent_1y`
+- `screen_time_weekly_hr_parent_2y`
+- `screen_time_weekly_hr_parent_3y`
+- `screen_time_weekly_hr_parent_4y`
+
+Mediator/outcome temporal plan:
+
+- screen time at 0y → p factor at 0y, 1y, 2y, 3y, 4y
+- screen time at 1y → p factor at 1y, 2y, 3y, 4y
+- screen time at 2y → p factor at 2y, 3y, 4y
+- screen time at 3y → p factor at 3y, 4y
+- screen time at 4y → p factor at 4y
+
+The script uses only GAM-significant SESgap → p factor outcomes from the **withoutBaselinePfactor** analysis. Therefore, the mediation is interpreted as mediation of current/future absolute behavioral risk, not mediation of p-factor change after baseline outcome adjustment.
+
+# 2. User settings
+
+```{r user-settings}
+############################################################
+## 0. User settings
+############################################################
+
+#SES_name <- "INR"
+#SES_name <- "Edu"
+SES_name <- "ADI"
+
+top_n <- 25
+top_tag <- paste0("top", top_n)
+group_tag <- paste0("high", top_n)
+
+## Fixed as requested: only use without-baseline-pfactor GAM results
+USE_BASELINE_OUTCOME_CONTROL <- FALSE
+baseline_tag_gam <- "withoutBaselinePfactor"
+
+USE_TRUE_SES_CONTROL <- TRUE
+USE_GAM_SIGNIFICANT_OUTCOMES_ONLY <- TRUE
+GAM_FDR_THRESHOLD <- 0.05
+
+## mediation::mediate() is more stable with lm + site fixed factor.
+## If you set this to TRUE, lmer will be used, but mediate() may fail with:
+## "mediator model is not yet implemented".
+# USE_SITE_RANDOM_EFFECT <- TRUE
+USE_SITE_RANDOM_EFFECT <- FALSE
+
+MEDIATION_SIMS <- 1000
+MIN_COMPLETE_N <- 100
+
+## FDR output:
+## The script always saves multiple FDR columns:
+##   1) no extra FDR after GAM selection: use raw ACME_P
+##   2) ACME_P_FDR_by_screen_source_time: within each screen source × mediator timepoint
+##   3) ACME_P_FDR_by_screen_source: within each screen source across all waves/outcomes
+##   4) ACME_P_FDR_global: across all successful mediation tests
+PRIMARY_FDR_COLUMN <- "ACME_P_FDR_by_screen_source_time"
+```
+
+# 3. Paths
+
+```{r paths}
+project_dir <- "/Users/zhaoshaoling/Documents/new/Project/brainEnvGap"
+
+############################################################
+## Topolabel files with youth / parent screen time wide variables
+############################################################
+
+topolabel_youth_dir <- file.path(
+  project_dir,
+  "medianAnalysis/only_inHighRisk/topoLabel",
+  top_tag,
+  "merged_with_ScreenTime_youth"
+)
+
+topolabel_parent_dir <- file.path(
+  project_dir,
+  "medianAnalysis/only_inHighRisk/topoLabel",
+  top_tag,
+  "merged_with_ScreenTime_parent"
+)
+
+topo_basename <- paste0(
+  "topoLabel_", SES_name, "_", group_tag,
+  "_General_withSESgap_merged_pfactor4y"
+)
+
+############################################################
+## Helper: find file robustly
+############################################################
+
+pick_first_existing <- function(paths, label = "File") {
+  hit <- paths[file.exists(paths)]
+  
+  if (length(hit) == 0) {
+    stop(
+      label, " does not exist. Checked paths:\n",
+      paste(paths, collapse = "\n")
+    )
+  }
+  
+  return(hit[[1]])
+}
+
+find_data_file <- function(dir_path, file_basename, label = "topolabel file") {
+  
+  if (!dir.exists(dir_path)) {
+    stop("Directory does not exist for ", label, ": ", dir_path)
+  }
+  
+  exact_candidates <- file.path(
+    dir_path,
+    c(
+      paste0(file_basename, "_withScreenTime.csv"),
+      paste0(file_basename, "_withScreenTime_youth.csv"),
+      paste0(file_basename, "_withScreenTime_parent.csv"),
+      paste0(file_basename, "_screen_time.csv"),
+      paste0(file_basename, "_screenTime.csv"),
+      paste0(file_basename, "_withScreenTimewide.csv"),
+      paste0(file_basename, ".csv"),
+      paste0(file_basename, ".CSV")
+    )
+  )
+  
+  exact_hits <- exact_candidates[file.exists(exact_candidates)]
+  if (length(exact_hits) > 0) {
+    return(exact_hits[[1]])
+  }
+  
+  ## fallback: any CSV whose name starts with file_basename
+  candidates <- list.files(
+    dir_path,
+    pattern = paste0("^", file_basename, ".*\\.[cC][sS][vV]$"),
+    full.names = TRUE
+  )
+  
+  if (length(candidates) == 0) {
+    stop(
+      "No ", label, " found for basename:\n",
+      file_basename,
+      "\nIn directory:\n",
+      dir_path
+    )
+  }
+  
+  candidates <- sort(candidates)
+  
+  if (length(candidates) > 1) {
+    warning(
+      "Multiple files found for ", file_basename,
+      ". The first one will be used:\n",
+      paste(candidates, collapse = "\n")
+    )
+  }
+  
+  return(candidates[[1]])
+}
+
+topolabel_youth_file <- find_data_file(
+  topolabel_youth_dir,
+  topo_basename,
+  label = "youth screen-time topolabel file"
+)
+
+topolabel_parent_file <- find_data_file(
+  topolabel_parent_dir,
+  topo_basename,
+  label = "parent screen-time topolabel file"
+)
+
+############################################################
+## True SES variable
+############################################################
+
+if (SES_name == "INR") {
+  true_ses_var <- "adjIncome"
+} else if (SES_name == "Edu") {
+  true_ses_var <- "meanParentEdu"
+} else if (SES_name == "ADI") {
+  true_ses_var <- "reshist_addr1_adi_perc"
+} else {
+  stop("Unknown SES_name. Please use INR, Edu, or ADI.")
+}
+
+############################################################
+## GAM result file: only withoutBaselinePfactor
+############################################################
+
+gam_result_dir_candidates <- c(
+  file.path(
+    project_dir, "ECNP2026/step03_SESgap/results_new_withSiteRandom",
+    top_tag, paste0("SESgap_", SES_name, "_", group_tag, "_results")
+  ),
+  file.path(
+    project_dir, "ECNP2026/step03_SESgap/results_new",
+    top_tag, paste0("SESgap_", SES_name, "_", group_tag, "_results")
+  )
+)
+
+gam_result_file_candidates <- as.vector(sapply(
+  gam_result_dir_candidates,
+  function(d) {
+    file.path(
+      d,
+      c(
+        paste0("SESgap_pfactor_gam_siteRandom_", baseline_tag_gam, ".csv"),
+        paste0("SESgap_pfactor_lm_gam_siteRandom_", baseline_tag_gam, ".csv"),
+        paste0("SESgap_pfactor_lm_gam_", baseline_tag_gam, ".csv")
+      )
+    )
+  }
+))
+
+gam_result_file <- pick_first_existing(
+  gam_result_file_candidates,
+  "GAM result file"
+)
+
+############################################################
+## Output directory
+############################################################
+
+site_tag <- ifelse(USE_SITE_RANDOM_EFFECT, "siteRandom", "siteFixed")
+
+output_root_dir <- file.path(
+  project_dir,
+  "medianAnalysis/only_inHighRisk/mediate_withScreenTime/results_new",
+  top_tag,
+  "mediation_withSESgap_sig/screen_time_youth_parent"
+)
+
+save_dir <- file.path(
+  output_root_dir,
+  SES_name,
+  paste0(
+    "GAMselected_withoutBaselineOutcome_",
+    site_tag
+  )
+)
+
+dir.create(save_dir, recursive = TRUE, showWarnings = FALSE)
+
+cat("SES_name:", SES_name, "\n")
+cat("Youth topolabel file:", topolabel_youth_file, "\n")
+cat("Parent topolabel file:", topolabel_parent_file, "\n")
+cat("GAM result file:", gam_result_file, "\n")
+cat("Save directory:", save_dir, "\n")
+```
+
+# 4. Read youth and parent topolabel data
+
+```{r read-data}
+df_youth_raw <- readr::read_csv(
+  topolabel_youth_file,
+  show_col_types = FALSE,
+  na = c("", "NA", "N/A", ".", "-999", "-9999")
+)
+
+df_parent_raw <- readr::read_csv(
+  topolabel_parent_file,
+  show_col_types = FALSE,
+  na = c("", "NA", "N/A", ".", "-999", "-9999")
+)
+
+if (!"src_subject_id" %in% names(df_youth_raw)) {
+  stop("src_subject_id is missing in youth topolabel file.")
+}
+if (!"src_subject_id" %in% names(df_parent_raw)) {
+  stop("src_subject_id is missing in parent topolabel file.")
+}
+
+df_youth_raw <- df_youth_raw %>%
+  mutate(src_subject_id = str_trim(as.character(src_subject_id)))
+
+df_parent_raw <- df_parent_raw %>%
+  mutate(src_subject_id = str_trim(as.character(src_subject_id)))
+
+cat("Youth data:", nrow(df_youth_raw), "rows,", ncol(df_youth_raw), "columns\n")
+cat("Parent data:", nrow(df_parent_raw), "rows,", ncol(df_parent_raw), "columns\n")
+```
+
+# 5. Standardize youth/parent screen-time variable names and merge
+
+```{r standardize-and-merge-screen}
+timepoints <- c("0y", "1y", "2y", "3y", "4y")
+time_index <- setNames(seq_along(timepoints) - 1, timepoints)
+
+mean_or_na <- function(x) {
+  x <- as.numeric(x)
+  if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)
+}
+
+make_screen_col_candidates <- function(tp, source_tag) {
+  
+  time_aliases <- switch(
+    tp,
+    "0y" = c("0y", "baseline", "0year"),
+    "1y" = c("1y", "1year", "year1"),
+    "2y" = c("2y", "2year", "year2"),
+    "3y" = c("3y", "3year", "year3"),
+    "4y" = c("4y", "4year", "year4")
+  )
+  
+  base_aliases <- c(
+    paste0("screen_time_weekly_hr_", time_aliases),
+    paste0("screen_time_daily_avg_hr_", time_aliases)
+  )
+  
+  c(
+    base_aliases,
+    paste0(base_aliases, "_", source_tag),
+    paste0("screen_time_weekly_hr_", source_tag, "_", time_aliases),
+    paste0("screen_time_daily_avg_hr_", source_tag, "_", time_aliases)
+  )
+}
+
+find_first_col <- function(df_names, candidates, label) {
+  hit <- intersect(candidates, df_names)
+  
+  if (length(hit) == 0) {
+    stop(
+      "Cannot find screen-time column for ", label,
+      ". Checked candidates:\n",
+      paste(candidates, collapse = "\n")
+    )
+  }
+  
+  return(hit[[1]])
+}
+
+extract_screen_wide <- function(dat, source_tag) {
+  
+  out <- dat %>%
+    transmute(src_subject_id = str_trim(as.character(src_subject_id)))
+  
+  for (tp in timepoints) {
+    
+    current_candidates <- make_screen_col_candidates(tp, source_tag)
+    
+    current_col <- find_first_col(
+      names(dat),
+      current_candidates,
+      paste0(source_tag, " ", tp)
+    )
+    
+    new_col <- paste0("screen_time_weekly_hr_", source_tag, "_", tp)
+    out[[new_col]] <- as.numeric(dat[[current_col]])
+    
+    message(
+      "Using ", current_col, " as ", new_col
+    )
+  }
+  
+  ## If there are duplicated subjects, take the mean of non-missing screen-time values.
+  out <- out %>%
+    group_by(src_subject_id) %>%
+    summarise(
+      across(
+        starts_with(paste0("screen_time_weekly_hr_", source_tag, "_")),
+        mean_or_na
+      ),
+      .groups = "drop"
+    )
+  
+  out
+}
+
+screen_youth <- extract_screen_wide(df_youth_raw, "youth")
+screen_parent <- extract_screen_wide(df_parent_raw, "parent")
+
+screen_vars_youth <- paste0("screen_time_weekly_hr_youth_", timepoints)
+screen_vars_parent <- paste0("screen_time_weekly_hr_parent_", timepoints)
+screen_vars_expected <- c(screen_vars_youth, screen_vars_parent)
+
+############################################################
+## Build base behavioral data
+## Use youth file as base because it contains the same topoLabel/pfactor structure.
+## Remove unsuffixed screen-time columns to avoid ambiguity, then attach standardized youth/parent variables.
+############################################################
+
+screen_like_cols <- grep(
+  "screen.*time|screentime",
+  names(df_youth_raw),
+  value = TRUE,
+  ignore.case = TRUE
+)
+
+df_behav <- df_youth_raw %>%
+  select(-any_of(screen_like_cols)) %>%
+  left_join(screen_youth, by = "src_subject_id") %>%
+  left_join(screen_parent, by = "src_subject_id")
+
+write_csv(
+  df_behav,
+  file.path(save_dir, "Merged_topolabel_with_youth_parent_screen_time.csv")
+)
+
+missing_screen_vars <- setdiff(screen_vars_expected, names(df_behav))
+if (length(missing_screen_vars) > 0) {
+  stop(
+    "Missing standardized screen-time variables after merge:\n",
+    paste(missing_screen_vars, collapse = ", ")
+  )
+}
+
+cat("Merged behavioral data:", nrow(df_behav), "rows,", ncol(df_behav), "columns\n")
+```
+
+# 6. Validate core variables
+
+```{r validate-core-vars}
+required_core_vars <- c(
+  "src_subject_id",
+  "SESgap",
+  "age",
+  "sex",
+  "motion",
+  "site_id"
+)
+
+missing_core_vars <- setdiff(required_core_vars, names(df_behav))
+if (length(missing_core_vars) > 0) {
+  stop(
+    paste0(
+      "Missing required variables:\n",
+      paste(missing_core_vars, collapse = ", ")
+    )
+  )
+}
+
+if (USE_TRUE_SES_CONTROL && !true_ses_var %in% names(df_behav)) {
+  stop("True SES variable is missing: ", true_ses_var)
+}
+
+df_behav <- df_behav %>%
+  mutate(
+    src_subject_id = str_trim(as.character(src_subject_id)),
+    SESgap_X = as.numeric(SESgap),
+    sex = as.factor(sex),
+    site_id = as.factor(site_id)
+  )
+
+if (USE_TRUE_SES_CONTROL) {
+  df_behav$True_SES <- as.numeric(df_behav[[true_ses_var]])
+}
+
+duplicate_ids <- df_behav %>%
+  count(src_subject_id, name = "n") %>%
+  filter(n > 1)
+
+if (nrow(duplicate_ids) > 0) {
+  warning("Duplicated src_subject_id values found in merged df_behav: ", nrow(duplicate_ids))
+}
+```
+
+# 7. Define p factor outcomes and screen-time mediator-outcome pairs
+
+```{r outcome-table}
+domains <- c("general", "EXT", "ADHD", "INT")
+
+get_outcome_name <- function(domain, tp, df_colnames) {
+  
+  candidate <- paste0(domain, "_", tp)
+  
+  if (candidate %in% df_colnames) {
+    return(candidate)
+  }
+  
+  if (tp == "0y") {
+    if (domain == "general" && "General" %in% df_colnames) return("General")
+    if (domain == "EXT" && "Ext" %in% df_colnames) return("Ext")
+    if (domain == "ADHD" && "ADHD" %in% df_colnames) return("ADHD")
+    if (domain == "INT" && "Int" %in% df_colnames) return("Int")
+  }
+  
+  return(NA_character_)
+}
+
+all_outcome_table <- tidyr::crossing(
+  Domain = domains,
+  Timepoint = timepoints
+) %>%
+  mutate(
+    Outcome = purrr::map2_chr(
+      Domain, Timepoint,
+      ~ get_outcome_name(.x, .y, names(df_behav))
+    ),
+    Outcome_Time_Index = time_index[Timepoint]
+  ) %>%
+  filter(!is.na(Outcome), Outcome %in% names(df_behav))
+
+mediator_table <- tidyr::crossing(
+  Screen_Source = c("youth", "parent"),
+  Mediator_Timepoint = timepoints
+) %>%
+  mutate(
+    Mediator_Base = paste0("screen_time_weekly_hr_", Screen_Source),
+    Mediator = paste0(Mediator_Base, "_", Mediator_Timepoint),
+    Mediator_Label = case_when(
+      Screen_Source == "youth" ~ "Youth-reported weekly screen time",
+      Screen_Source == "parent" ~ "Parent-reported weekly screen time",
+      TRUE ~ Screen_Source
+    ),
+    Mediator_Time_Index = time_index[Mediator_Timepoint]
+  ) %>%
+  filter(Mediator %in% names(df_behav))
+
+analysis_plan_all <- tidyr::crossing(
+  mediator_table,
+  all_outcome_table
+) %>%
+  mutate(
+    Temporal_Order = case_when(
+      Outcome_Time_Index > Mediator_Time_Index ~ "prospective",
+      Outcome_Time_Index == Mediator_Time_Index ~ "contemporaneous",
+      TRUE ~ "invalid"
+    )
+  ) %>%
+  filter(Outcome_Time_Index >= Mediator_Time_Index) %>%
+  arrange(Screen_Source, Mediator_Time_Index, Domain, Outcome_Time_Index)
+
+cat("All possible screen-time mediation models before GAM filtering:", nrow(analysis_plan_all), "\n")
+```
+
+# 8. Restrict to GAM-significant SESgap outcomes
+
+```{r select-gam-outcomes}
+if (USE_GAM_SIGNIFICANT_OUTCOMES_ONLY) {
+  
+  if (!file.exists(gam_result_file)) {
+    stop("GAM result file does not exist: ", gam_result_file)
+  }
+  
+  gam_df <- readr::read_csv(gam_result_file, show_col_types = FALSE)
+  
+  required_gam_vars <- c(
+    "Model", "Domain", "Timepoint", "Outcome",
+    "estimate", "p.value", "p_fdr_by_domain_timepoints"
+  )
+  
+  missing_gam_vars <- setdiff(required_gam_vars, names(gam_df))
+  
+  if (length(missing_gam_vars) > 0) {
+    stop(
+      paste0(
+        "GAM result file is missing:\n",
+        paste(missing_gam_vars, collapse = ", ")
+      )
+    )
+  }
+  
+  selected_gam_outcomes <- gam_df %>%
+    filter(str_detect(tolower(Model), "gam")) %>%
+    { if ("Control_Baseline_Pfactor" %in% names(.)) filter(., Control_Baseline_Pfactor == FALSE) else . } %>%
+    filter(p_fdr_by_domain_timepoints <= GAM_FDR_THRESHOLD) %>%
+    select(
+      Domain, Timepoint, Outcome,
+      GAM_Model = Model,
+      GAM_Estimate = estimate,
+      GAM_P = p.value,
+      GAM_P_FDR_by_domain_timepoints = p_fdr_by_domain_timepoints
+    ) %>%
+    distinct()
+  
+  if (nrow(selected_gam_outcomes) == 0) {
+    stop("No GAM-significant outcomes found in the withoutBaselinePfactor result file.")
+  }
+  
+  selected_analysis_plan <- analysis_plan_all %>%
+    inner_join(
+      selected_gam_outcomes,
+      by = c("Domain", "Timepoint", "Outcome")
+    )
+  
+} else {
+  
+  selected_analysis_plan <- analysis_plan_all %>%
+    mutate(
+      GAM_Model = NA_character_,
+      GAM_Estimate = NA_real_,
+      GAM_P = NA_real_,
+      GAM_P_FDR_by_domain_timepoints = NA_real_
+    )
+}
+
+if (nrow(selected_analysis_plan) == 0) {
+  stop("No mediation models remain after GAM filtering.")
+}
+
+write_csv(
+  selected_analysis_plan,
+  file.path(save_dir, "Selected_screenTime_youth_parent_mediator_outcome_plan.csv")
+)
+
+cat("Selected mediation models after GAM filtering:", nrow(selected_analysis_plan), "\n")
+print(selected_analysis_plan)
+```
+
+# 9. Helper functions
+
+```{r helper-functions}
+safe_scale <- function(x, variable_name) {
+  x <- as.numeric(x)
+  x[!is.finite(x)] <- NA_real_
+  x_sd <- sd(x, na.rm = TRUE)
+  if (all(is.na(x)) || is.na(x_sd) || x_sd == 0) {
+    stop(variable_name, " has no usable variance.")
+  }
+  as.numeric(scale(x))
+}
+
+first_existing_p_col <- function(coef_mat) {
+  candidates <- c("Pr(>|t|)", "Pr(>|z|)")
+  hit <- intersect(candidates, colnames(coef_mat))
+  if (length(hit) == 0) return(NA_character_)
+  hit[[1]]
+}
+
+extract_fixed_row <- function(model, term) {
+  cm <- coef(summary(model))
+  if (!term %in% rownames(cm)) {
+    stop("Term not found in model coefficient table: ", term)
+  }
+  
+  p_col <- first_existing_p_col(cm)
+  
+  tibble(
+    Estimate = unname(cm[term, "Estimate"]),
+    Std_Error = unname(cm[term, "Std. Error"]),
+    Statistic = if ("t value" %in% colnames(cm)) {
+      unname(cm[term, "t value"])
+    } else if ("z value" %in% colnames(cm)) {
+      unname(cm[term, "z value"])
+    } else {
+      NA_real_
+    },
+    P = if (!is.na(p_col)) unname(cm[term, p_col]) else NA_real_
+  )
+}
+```
+
+# 10. Mediation function
+
+```{r mediation-function}
+run_sesgap_screen_mediation <- function(
+    mediator_var,
+    mediator_base,
+    screen_source,
+    mediator_timepoint,
+    outcome_var,
+    outcome_timepoint,
+    data,
+    sims = 1000,
+    use_true_ses_control = TRUE,
+    use_site_random_effect = TRUE,
+    min_complete_n = 100
+) {
+  
+  required_vars <- c(
+    "SESgap_X", mediator_var, outcome_var,
+    "age", "sex", "motion", "site_id"
+  )
+  
+  if (use_true_ses_control) {
+    required_vars <- c(required_vars, "True_SES")
+  }
+  
+  missing_vars <- setdiff(required_vars, names(data))
+  if (length(missing_vars) > 0) {
+    stop("Missing variables: ", paste(missing_vars, collapse = ", "))
+  }
+  
+  tmp_df <- data %>%
+    transmute(
+      SESgap_X = as.numeric(SESgap_X),
+      Mediator_Value = as.numeric(.data[[mediator_var]]),
+      outcome = as.numeric(.data[[outcome_var]]),
+      age = as.numeric(age),
+      sex = as.factor(sex),
+      motion = as.numeric(motion),
+      site_id = as.factor(site_id),
+      True_SES = if (use_true_ses_control) as.numeric(True_SES) else NA_real_
+    )
+  
+  complete_vars <- c(
+    "SESgap_X", "Mediator_Value", "outcome",
+    "age", "sex", "motion", "site_id"
+  )
+  
+  if (use_true_ses_control) {
+    complete_vars <- c(complete_vars, "True_SES")
+  }
+  
+  tmp_df <- tmp_df %>%
+    drop_na(all_of(complete_vars)) %>%
+    droplevels()
+  
+  if (nrow(tmp_df) < min_complete_n) {
+    stop("Complete-case N below threshold: ", nrow(tmp_df))
+  }
+  if (nlevels(tmp_df$sex) < 2) stop("sex has fewer than two levels.")
+  if (nlevels(tmp_df$site_id) < 2) stop("site_id has fewer than two levels.")
+  
+  tmp_df <- tmp_df %>%
+    mutate(
+      SESgap_z = safe_scale(SESgap_X, "SESgap_X"),
+      Mediator_z = safe_scale(Mediator_Value, mediator_var),
+      outcome_z = safe_scale(outcome, outcome_var),
+      age_z = safe_scale(age, "age"),
+      motion_z = safe_scale(motion, "motion")
+    )
+  
+  if (use_true_ses_control) {
+    tmp_df$True_SES_z <- safe_scale(tmp_df$True_SES, "True_SES")
+  }
+  
+  mediator_rhs <- c(
+    "SESgap_z",
+    "splines::ns(age_z, df = 3)",
+    "sex",
+    "motion_z"
+  )
+  if (use_true_ses_control) mediator_rhs <- c(mediator_rhs, "True_SES_z")
+  
+  outcome_rhs <- c(
+    "SESgap_z",
+    "Mediator_z",
+    "splines::ns(age_z, df = 3)",
+    "sex",
+    "motion_z"
+  )
+  if (use_true_ses_control) outcome_rhs <- c(outcome_rhs, "True_SES_z")
+  
+  if (use_site_random_effect) {
+    mediator_formula <- as.formula(
+      paste("Mediator_z ~", paste(c(mediator_rhs, "(1 | site_id)"), collapse = " + "))
+    )
+    outcome_formula <- as.formula(
+      paste("outcome_z ~", paste(c(outcome_rhs, "(1 | site_id)"), collapse = " + "))
+    )
+    
+    mediator_model <- lmerTest::lmer(
+      mediator_formula,
+      data = tmp_df,
+      REML = FALSE,
+      control = lme4::lmerControl(
+        optimizer = "bobyqa",
+        optCtrl = list(maxfun = 2e5)
+      )
+    )
+    
+    outcome_model <- lmerTest::lmer(
+      outcome_formula,
+      data = tmp_df,
+      REML = FALSE,
+      control = lme4::lmerControl(
+        optimizer = "bobyqa",
+        optCtrl = list(maxfun = 2e5)
+      )
+    )
+    
+    mediator_singular <- lme4::isSingular(mediator_model, tol = 1e-4)
+    outcome_singular <- lme4::isSingular(outcome_model, tol = 1e-4)
+    
+  } else {
+    
+    mediator_formula <- as.formula(
+      paste("Mediator_z ~", paste(c(mediator_rhs, "site_id"), collapse = " + "))
+    )
+    outcome_formula <- as.formula(
+      paste("outcome_z ~", paste(c(outcome_rhs, "site_id"), collapse = " + "))
+    )
+    
+    mediator_model <- lm(mediator_formula, data = tmp_df)
+    outcome_model <- lm(outcome_formula, data = tmp_df)
+    
+    mediator_singular <- NA
+    outcome_singular <- NA
+  }
+  
+  med_fit <- mediation::mediate(
+    model.m = mediator_model,
+    model.y = outcome_model,
+    treat = "SESgap_z",
+    mediator = "Mediator_z",
+    boot = FALSE,
+    sims = sims
+  )
+  
+  med_sum <- summary(med_fit)
+  
+  a_path <- extract_fixed_row(mediator_model, "SESgap_z")
+  b_path <- extract_fixed_row(outcome_model, "Mediator_z")
+  c_prime_path <- extract_fixed_row(outcome_model, "SESgap_z")
+  
+  tibble(
+    Mediator = mediator_var,
+    Mediator_Base = mediator_base,
+    Screen_Source = screen_source,
+    Mediator_Timepoint = mediator_timepoint,
+    Outcome = outcome_var,
+    Outcome_Timepoint = outcome_timepoint,
+    Temporal_Order = ifelse(
+      mediator_timepoint == outcome_timepoint,
+      "contemporaneous",
+      "prospective"
+    ),
+    N = nrow(tmp_df),
+    
+    A_Path_Estimate = a_path$Estimate,
+    A_Path_SE = a_path$Std_Error,
+    A_Path_Statistic = a_path$Statistic,
+    A_Path_P = a_path$P,
+    
+    B_Path_Estimate = b_path$Estimate,
+    B_Path_SE = b_path$Std_Error,
+    B_Path_Statistic = b_path$Statistic,
+    B_Path_P = b_path$P,
+    
+    Cprime_Path_Estimate = c_prime_path$Estimate,
+    Cprime_Path_SE = c_prime_path$Std_Error,
+    Cprime_Path_Statistic = c_prime_path$Statistic,
+    Cprime_Path_P = c_prime_path$P,
+    
+    ACME = med_sum$d0,
+    ACME_CI_low = med_sum$d0.ci[1],
+    ACME_CI_high = med_sum$d0.ci[2],
+    ACME_P = med_sum$d0.p,
+    
+    ADE = med_sum$z0,
+    ADE_CI_low = med_sum$z0.ci[1],
+    ADE_CI_high = med_sum$z0.ci[2],
+    ADE_P = med_sum$z0.p,
+    
+    Total_Effect = med_sum$tau.coef,
+    Total_Effect_CI_low = med_sum$tau.ci[1],
+    Total_Effect_CI_high = med_sum$tau.ci[2],
+    Total_Effect_P = med_sum$tau.p,
+    
+    Prop_Mediated = med_sum$n0,
+    Prop_Mediated_CI_low = med_sum$n0.ci[1],
+    Prop_Mediated_CI_high = med_sum$n0.ci[2],
+    Prop_Mediated_P = med_sum$n0.p,
+    
+    Use_Baseline_Outcome_Control = FALSE,
+    Use_True_SES_Control = use_true_ses_control,
+    True_SES_Var = ifelse(use_true_ses_control, true_ses_var, NA_character_),
+    Use_Site_Random_Effect = use_site_random_effect,
+    Mediator_Model_Singular = mediator_singular,
+    Outcome_Model_Singular = outcome_singular,
+    Mediator_Formula = paste(deparse(mediator_formula), collapse = ""),
+    Outcome_Formula = paste(deparse(outcome_formula), collapse = "")
+  )
+}
+```
+
+# 11. Run mediation models
+
+```{r run-models}
+mediation_results_list <- vector("list", nrow(selected_analysis_plan))
+
+for (k in seq_len(nrow(selected_analysis_plan))) {
+  
+  current <- selected_analysis_plan[k, ]
+  
+  cat(
+    "\nRunning:",
+    current$Mediator,
+    "→",
+    current$Outcome,
+    "(", current$Temporal_Order, ")\n"
+  )
+  
+  tmp_res <- tryCatch(
+    run_sesgap_screen_mediation(
+      mediator_var = current$Mediator,
+      mediator_base = current$Mediator_Base,
+      screen_source = current$Screen_Source,
+      mediator_timepoint = current$Mediator_Timepoint,
+      outcome_var = current$Outcome,
+      outcome_timepoint = current$Timepoint,
+      data = df_behav,
+      sims = MEDIATION_SIMS,
+      use_true_ses_control = USE_TRUE_SES_CONTROL,
+      use_site_random_effect = USE_SITE_RANDOM_EFFECT,
+      min_complete_n = MIN_COMPLETE_N
+    ) %>%
+      mutate(Error_Message = NA_character_),
+    
+    error = function(e) {
+      warning(
+        "Model failed for ", current$Mediator,
+        " → ", current$Outcome,
+        ": ", conditionMessage(e)
+      )
+      
+      tibble(
+        Mediator = current$Mediator,
+        Mediator_Base = current$Mediator_Base,
+        Screen_Source = current$Screen_Source,
+        Mediator_Timepoint = current$Mediator_Timepoint,
+        Outcome = current$Outcome,
+        Outcome_Timepoint = current$Timepoint,
+        Temporal_Order = current$Temporal_Order,
+        Error_Message = conditionMessage(e)
+      )
+    }
+  )
+  
+  mediation_results_list[[k]] <- tmp_res %>%
+    mutate(
+      Domain = current$Domain,
+      Timepoint = current$Timepoint,
+      Mediator_Label = current$Mediator_Label,
+      Analysis_Type = "GAM_selected_SESgap_screen_time_youth_parent_mediation_withoutBaselineOutcome",
+      GAM_Model = current$GAM_Model,
+      GAM_Estimate = current$GAM_Estimate,
+      GAM_P = current$GAM_P,
+      GAM_P_FDR_by_domain_timepoints = current$GAM_P_FDR_by_domain_timepoints
+    )
+}
+
+mediation_results <- bind_rows(mediation_results_list) %>%
+  mutate(Model_Success = is.na(Error_Message))
+```
+
+# 12. FDR correction
+
+```{r fdr}
+## No extra mediation-level FDR after GAM selection:
+## Use ACME_P directly. This is the most liberal summary.
+
+mediation_results <- mediation_results %>%
+  mutate(
+    ACME_P_noExtraFDR_afterGAMSelection = ACME_P,
+    ADE_P_noExtraFDR_afterGAMSelection = ADE_P,
+    Total_Effect_P_noExtraFDR_afterGAMSelection = Total_Effect_P
+  )
+
+## FDR within the same screen source × same mediator timepoint.
+## Example: parent-reported 0y screen time mediating all selected 0y/1y/2y/3y/4y p-factor outcomes.
+mediation_results <- mediation_results %>%
+  group_by(Screen_Source, Mediator_Timepoint) %>%
+  mutate(
+    ACME_P_FDR_by_screen_source_time = ifelse(
+      Model_Success,
+      p.adjust(ACME_P, method = "fdr"),
+      NA_real_
+    ),
+    ADE_P_FDR_by_screen_source_time = ifelse(
+      Model_Success,
+      p.adjust(ADE_P, method = "fdr"),
+      NA_real_
+    ),
+    Total_Effect_P_FDR_by_screen_source_time = ifelse(
+      Model_Success,
+      p.adjust(Total_Effect_P, method = "fdr"),
+      NA_real_
+    )
+  ) %>%
+  ungroup()
+
+## FDR within the same screen source across all mediator waves and outcomes.
+mediation_results <- mediation_results %>%
+  group_by(Screen_Source) %>%
+  mutate(
+    ACME_P_FDR_by_screen_source = ifelse(
+      Model_Success,
+      p.adjust(ACME_P, method = "fdr"),
+      NA_real_
+    ),
+    ADE_P_FDR_by_screen_source = ifelse(
+      Model_Success,
+      p.adjust(ADE_P, method = "fdr"),
+      NA_real_
+    ),
+    Total_Effect_P_FDR_by_screen_source = ifelse(
+      Model_Success,
+      p.adjust(Total_Effect_P, method = "fdr"),
+      NA_real_
+    )
+  ) %>%
+  ungroup()
+
+## Global FDR across all successful mediation tests.
+mediation_results <- mediation_results %>%
+  mutate(
+    ACME_P_FDR_global = ifelse(
+      Model_Success,
+      p.adjust(ACME_P, method = "fdr"),
+      NA_real_
+    ),
+    ADE_P_FDR_global = ifelse(
+      Model_Success,
+      p.adjust(ADE_P, method = "fdr"),
+      NA_real_
+    ),
+    Total_Effect_P_FDR_global = ifelse(
+      Model_Success,
+      p.adjust(Total_Effect_P, method = "fdr"),
+      NA_real_
+    )
+  )
+```
+
+# 13. Summaries and output
+
+```{r summaries}
+sig_no_extra_fdr <- mediation_results %>%
+  filter(Model_Success, ACME_P_noExtraFDR_afterGAMSelection < 0.05) %>%
+  arrange(Screen_Source, Mediator_Timepoint, Domain, Timepoint, ACME_P)
+
+sig_fdr_by_screen_source_time <- mediation_results %>%
+  filter(Model_Success, ACME_P_FDR_by_screen_source_time < 0.05) %>%
+  arrange(Screen_Source, Mediator_Timepoint, Domain, Timepoint, ACME_P_FDR_by_screen_source_time)
+
+sig_fdr_by_screen_source <- mediation_results %>%
+  filter(Model_Success, ACME_P_FDR_by_screen_source < 0.05) %>%
+  arrange(Screen_Source, Mediator_Timepoint, Domain, Timepoint, ACME_P_FDR_by_screen_source)
+
+sig_fdr_global <- mediation_results %>%
+  filter(Model_Success, ACME_P_FDR_global < 0.05) %>%
+  arrange(Screen_Source, Mediator_Timepoint, Domain, Timepoint, ACME_P_FDR_global)
+
+prospective_results <- mediation_results %>%
+  filter(Model_Success, Temporal_Order == "prospective")
+
+sig_prospective_by_screen_source_time <- prospective_results %>%
+  filter(ACME_P_FDR_by_screen_source_time < 0.05) %>%
+  arrange(Screen_Source, Mediator_Timepoint, Domain, Timepoint, ACME_P_FDR_by_screen_source_time)
+
+failed_models <- mediation_results %>%
+  filter(!Model_Success) %>%
+  select(
+    Mediator, Mediator_Base, Screen_Source, Mediator_Timepoint,
+    Outcome, Outcome_Timepoint,
+    Domain, Error_Message
+  )
+
+screen_time_summary <- df_behav %>%
+  summarise(
+    across(
+      all_of(screen_vars_expected),
+      list(
+        n = ~ sum(!is.na(.x)),
+        mean = ~ mean(.x, na.rm = TRUE),
+        sd = ~ sd(.x, na.rm = TRUE),
+        median = ~ median(.x, na.rm = TRUE),
+        q1 = ~ quantile(.x, 0.25, na.rm = TRUE),
+        q3 = ~ quantile(.x, 0.75, na.rm = TRUE)
+      ),
+      .names = "{.col}_{.fn}"
+    )
+  )
+
+write_csv(
+  mediation_results,
+  file.path(save_dir, "GAM_selected_screenTime_youth_parent_mediation_results_all.csv")
+)
+
+write_csv(
+  sig_no_extra_fdr,
+  file.path(save_dir, "Significant_screenTime_mediation_noExtraFDR_afterGAMSelection.csv")
+)
+
+write_csv(
+  sig_fdr_by_screen_source_time,
+  file.path(save_dir, "Significant_screenTime_mediation_FDR_byScreenSourceTime.csv")
+)
+
+write_csv(
+  sig_fdr_by_screen_source,
+  file.path(save_dir, "Significant_screenTime_mediation_FDR_byScreenSource.csv")
+)
+
+write_csv(
+  sig_fdr_global,
+  file.path(save_dir, "Significant_screenTime_mediation_FDR_global.csv")
+)
+
+write_csv(
+  prospective_results,
+  file.path(save_dir, "Prospective_screenTime_mediation_results.csv")
+)
+
+write_csv(
+  sig_prospective_by_screen_source_time,
+  file.path(save_dir, "Significant_prospective_screenTime_mediation_FDR_byScreenSourceTime.csv")
+)
+
+write_csv(
+  failed_models,
+  file.path(save_dir, "Failed_models.csv")
+)
+
+write_csv(
+  screen_time_summary,
+  file.path(save_dir, "ScreenTime_youth_parent_descriptive_statistics.csv")
+)
+
+cat("\nDone. Results saved to:\n", save_dir, "\n")
+```
+
+# 14. How to report FDR correction
+
+For reporting, the recommended primary mediation-level correction is:
+
+- `ACME_P_FDR_by_screen_source_time`
+
+This treats one screen source at one wave as a family of mediation tests across the selected p-factor outcomes. This matches the triangular analysis plan: for example, `screen_time_weekly_hr_parent_0y` is tested against multiple later/current outcomes.
+
+Use these as sensitivity analyses:
+
+- `ACME_P_noExtraFDR_afterGAMSelection`: liberal, because only the upstream GAM outcomes were FDR-selected.
+- `ACME_P_FDR_by_screen_source`: more conservative, within each screen source across all mediator waves and outcomes.
+- `ACME_P_FDR_global`: most conservative, across all mediation tests.
+
+# 15. Session information
+
+```{r session-info}
+sessionInfo()
+```
